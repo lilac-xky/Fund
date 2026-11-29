@@ -21,6 +21,7 @@ import com.lilac.engine.EstimateThresholds;
 import com.lilac.engine.TierResolver;
 import com.lilac.engine.model.EstimateCalibrationVerdict;
 import com.lilac.engine.model.EstimateHistoryStats;
+import com.lilac.enums.EstimateBranch;
 import com.lilac.enums.EstimateTier;
 import com.lilac.enums.FundCategory;
 import com.lilac.enums.HoldingStatus;
@@ -281,12 +282,28 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
      */
     private String alignmentIssue(EstimateSnapshotVO snapshot, LocalDate tradeDate) {
         LocalDate quoteDate = snapshot.getQuoteDate();
-        if (quoteDate != null && quoteDate.isBefore(tradeDate)) {
-            // 行情停在更早的交易日，预估算的是那天的涨跌，拿它比当日净值必然是假误差
-            return "留存行情日期为 " + quoteDate + "，早于校准日 " + tradeDate
-                    + "（行情未更新），预估与当日净值不对应，已跳过";
+        if (quoteDate == null || !quoteDate.isBefore(tradeDate)) {
+            return null;
         }
-        return null;
+        if (isMultiProxyBond(snapshot)) {
+            // 债券多代理曾经把净值日写进 quoteDate，那个值本来就不代表行情日期，
+            // 拿它判「行情未更新」会把这批基金永久排除在校准之外
+            return null;
+        }
+        // 行情停在更早的交易日，预估算的是那天的涨跌，拿它比当日净值必然是假误差
+        return "留存行情日期为 " + quoteDate + "，早于校准日 " + tradeDate
+                + "（行情未更新），预估与当日净值不对应，已跳过";
+    }
+
+    /**
+     * 判断该留存是否属于债券多代理分支，这类留存的 quoteDate 不代表真实行情日期
+     *
+     * @param snapshot 当日预估留存
+     * @return 债券多代理返回 true
+     */
+    private boolean isMultiProxyBond(EstimateSnapshotVO snapshot) {
+        return snapshot.getBranch() == EstimateBranch.BOND_PROXY
+                && snapshot.getCategory() == FundCategory.BOND;
     }
 
     /**

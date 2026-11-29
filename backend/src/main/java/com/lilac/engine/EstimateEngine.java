@@ -263,10 +263,9 @@ public class EstimateEngine {
         outcome.setTier(tierResolver.resolve(outcome.getCategory(), stats, recentStats(context),
                 context.getPreviousTier(), thresholds));
         outcome.setConfidence(confidenceResolver.resolve(HUNDRED, stats, context.isDegraded(), thresholds));
-        // 多代理时没有单一代理行情可借日期，按快照的净值日兜底，避免留空
-        outcome.setQuoteDate(multiModel == null ? quote.getTradeDate()
-                : context.getSnapshot() == null ? null : context.getSnapshot().getNetWorthDate());
-        outcome.setRealtime(multiModel == null ? quote.getRealtime() : Boolean.FALSE);        // 债券分支用整只基金作单位，覆盖率按满额给出
+        // 多代理时每个代理都有当日行情，取其中最新交易日；取不到才退回净值日，绝不用一枚错的口径
+        outcome.setQuoteDate(multiModel == null ? quote.getTradeDate() : latestProxyDate(context, quote));        outcome.setRealtime(multiModel == null ? quote.getRealtime() : Boolean.FALSE);
+        // 债券分支用整只基金作单位，覆盖率按满额给出
         outcome.setCoverage(HUNDRED);
         fillSnapshotDates(context, outcome);
         fillAllocationDate(context, outcome);
@@ -526,7 +525,7 @@ public class EstimateEngine {
     }
 
     /**
-     * 取行情中的最新交易日
+     * 判定行情来自哪个交易日
      *
      * @param quotes 行情集合
      * @return 最新交易日，全部不可用时为 null
@@ -537,6 +536,24 @@ public class EstimateEngine {
         }
         return quotes.values().stream().filter(MarketQuote::usable).map(MarketQuote::getTradeDate)
                 .filter(Objects::nonNull).max(LocalDate::compareTo).orElse(null);
+    }
+
+    /**
+     * 债券多代理情形下这次估算实际用的是哪天的行情，优先各代理行情日期，其次净值日
+     *
+     * @param context 预估输入
+     * @param quote   单代理行情，可为 null
+     * @return 行情日期
+     */
+    private LocalDate latestProxyDate(EstimateContext context, MarketQuote quote) {
+        LocalDate fromProxies = context.getBondProxyQuoteDate();
+        if (fromProxies != null) {
+            return fromProxies;
+        }
+        if (quote != null && quote.getTradeDate() != null) {
+            return quote.getTradeDate();
+        }
+        return context.getSnapshot() == null ? null : context.getSnapshot().getNetWorthDate();
     }
 
     /**

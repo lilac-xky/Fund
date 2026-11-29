@@ -71,6 +71,11 @@ public class EstimateContext {
     private Map<String, java.math.BigDecimal> bondProxyChanges;
 
     /**
+     * 债券各代理行情所属的最晚交易日，用于标明这次估算用的是哪天的行情
+     */
+    private java.time.LocalDate bondProxyQuoteDate;
+
+    /**
      * 代理标的 α 与 β 回归结果，仅指数直取分支使用；为 null 表示直接沿用代理涨跌
      */
     private BetaModel indexBetaModel;

@@ -576,6 +576,26 @@ public class EstimateServiceImpl implements EstimateService {
             changes.put(symbol, quote.getChangePercent());
         }
         context.setBondProxyChanges(changes.isEmpty() ? null : changes);
+        // 多代理合成没有单一行情可借日期，这里把各代理的实际交易日带出去，供校准对齐全
+        context.setBondProxyQuoteDate(quoteDateOf(quotes, changes.keySet()));
+    }
+
+    /**
+     * 取各代理行情里最晚的交易日，全部不可用时返回 null
+     *
+     * @param quotes  全部行情
+     * @param symbols 代理标的完整代码
+     * @return 最晚交易日
+     */
+    private LocalDate quoteDateOf(Map<String, MarketQuote> quotes, java.util.Set<String> symbols) {
+        return symbols.stream()
+                .map(quotes::get)
+                .filter(java.util.Objects::nonNull)
+                .filter(MarketQuote::usable)
+                .map(MarketQuote::getTradeDate)
+                .filter(java.util.Objects::nonNull)
+                .max(LocalDate::compareTo)
+                .orElse(null);
     }
 
     /**

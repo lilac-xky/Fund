@@ -441,6 +441,50 @@ class EstimateCalibrationIntegrationTest {
     }
 
     /**
+     * 债券多代理曾经把净值日写进 quoteDate，那个值不代表行情日期；
+     * 若继续按它拦截，这批基金会被永久排除在校准之外（生产上漏的正是 004156/004401/012118）
+     */
+    @Test
+    @DisplayName("债券多代理的滞后 quoteDate 不再拦截校准")
+    void staleQuoteDateOfBondProxyStillCalibrates() {
+        saveVariety("OF:990012", VarietyType.OF, "990012", "兴全恒裕债券C", FundCategory.BOND);
+        saveNetWorth("990012", DAY2, "-0.11", "-0.11");
+        saveSnapshot("OF:990012", DAY2, "BOND", "BOND_PROXY", "A", "-0.11", null, null, null);
+        EstimateSnapshot row = estimateSnapshotMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(EstimateSnapshot::getVarietyKey, "OF:990012")
+                .eq(EstimateSnapshot::getTradeDate, DAY2));
+        // 旧口径写进去的是净值日（前一天）
+        row.setQuoteDate(DAY1);
+        estimateSnapshotMapper.update(row);
+
+        CalibrationResultVO result = calibrationService.calibrate(requestOf(DAY2));
+
+        assertThat(result.getCalibratedCount()).isEqualTo(1);
+        assertThat(result.getGaps()).isEmpty();
+    }
+
+    /**
+     * 放宽只针对债券多代理，股票型行情滞后仍必须拦，否则会拿昨日行情算出的数比今日净值
+     */
+    @Test
+    @DisplayName("放宽不波及股票型")
+    void staleQuoteDateOfStockStillGaps() {
+        saveVariety("OF:990001", VarietyType.OF, "990001", "招商中证白酒指数A", FundCategory.STOCK);
+        saveNetWorth("990001", DAY2, "0.50", "0.60");
+        saveSnapshot("OF:990001", DAY2, "STOCK", "INDEX_ONLY", "A", "0.50", null, null, null);
+        EstimateSnapshot row = estimateSnapshotMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(EstimateSnapshot::getVarietyKey, "OF:990001")
+                .eq(EstimateSnapshot::getTradeDate, DAY2));
+        row.setQuoteDate(DAY1);
+        estimateSnapshotMapper.update(row);
+
+        CalibrationResultVO result = calibrationService.calibrate(requestOf(DAY2));
+
+        assertThat(result.getCalibratedCount()).isZero();
+        assertThat(result.getGaps().get(0).getReason()).contains("不对应");
+    }
+
+    /**
      * 白天跑一次预估后当日留存即可被晚间校准读到，形成闭环
      */
     @Test
