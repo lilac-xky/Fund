@@ -32,6 +32,11 @@ public class SourceEventRecorder {
      */
     private static final int MESSAGE_LIMIT = 500;
 
+    /**
+     * 连续失败达到该次数即判为失效，页面标红而不是「抖动」
+     */
+    private static final int BROKEN_AFTER = 3;
+
     @Value("${fund.adapter.probe.enabled:true}")
     private boolean enabled;
 
@@ -92,7 +97,7 @@ public class SourceEventRecorder {
     }
 
     /**
-     * 汇总指定日期区间内各数据源的成败次数
+     * 汇总指定日期区间内各数据源的成败次数与当前状态
      *
      * @param request 查询请求
      * @return 各源统计，按失败次数降序
@@ -101,12 +106,15 @@ public class SourceEventRecorder {
         SourceEventQueryRequest query = request == null ? new SourceEventQueryRequest() : request;
         LocalDate start = query.getStartDate() == null ? LocalDate.now().minusDays(7) : query.getStartDate();
         LocalDate end = query.getEndDate() == null ? LocalDate.now() : query.getEndDate();
+        // 必须按时间升序取，否则算不出「从最近一次往前连续失败了几次」
         List<SourceEventRecord> rows = sourceEventMapper.selectListByQuery(QueryWrapper.create()
                 .ge(SourceEventRecord::getHappenedAt, start.atStartOfDay())
-                .lt(SourceEventRecord::getHappenedAt, end.plusDays(1).atStartOfDay()));
+                .lt(SourceEventRecord::getHappenedAt, end.plusDays(1).atStartOfDay())
+                .orderBy(SourceEventRecord::getHappenedAt, true));
         Map<String, SourceStatVO> grouped = new LinkedHashMap<>();
         // 按源 + 目标聚合失败明细，页面需要看到「哪个代码在失败」而不只是一个总数
         Map<String, SourceFailureTargetVO> targetFailures = new LinkedHashMap<>();
+        Map<String, Integer> consecutive = new LinkedHashMap<>();
         for (SourceEventRecord row : rows) {
             SourceStatVO stat = grouped.computeIfAbsent(row.getSource(), key -> {
                 SourceStatVO vo = new SourceStatVO();
@@ -122,11 +130,16 @@ public class SourceEventRecorder {
             stat.setTotalCount(stat.getTotalCount() + 1);
             if (Boolean.TRUE.equals(row.getSuccess())) {
                 stat.setSuccessCount(stat.getSuccessCount() + 1);
+                stat.setLastSuccessAt(row.getHappenedAt());
+                // 成功即清零，连续失败只反映「最近这一轮」而不是总量
+                consecutive.put(row.getSource(), 0);
             } else if (FailureKind.NO_DATA.equals(row.getFailureKind())) {
                 // 无数据是「标的本身取不到」，不是源坏了，单独计数不进失败率
                 stat.setNoDataCount(stat.getNoDataCount() + 1);
             } else {
                 stat.setFailureCount(stat.getFailureCount() + 1);
+                stat.setLastFailureAt(row.getHappenedAt());
+                consecutive.merge(row.getSource(), 1, Integer::sum);
                 String key = row.getSource() + "|" + row.getTarget() + "|" + row.getFailureKind();
                 SourceFailureTargetVO detail = targetFailures.computeIfAbsent(key, ignored -> {
                     SourceFailureTargetVO vo = new SourceFailureTargetVO();
@@ -155,10 +168,58 @@ public class SourceEventRecorder {
         List<SourceStatVO> stats = new ArrayList<>(grouped.values());
         stats.forEach(stat -> {
             fillRate(stat);
+            fillState(stat, consecutive.getOrDefault(stat.getSource(), 0));
             stat.getFailureTargets().sort((left, right) -> Integer.compare(right.getCount(), left.getCount()));
         });
-        stats.sort((left, right) -> Integer.compare(right.getFailureCount(), left.getFailureCount()));
+        stats.sort((left, right) -> {
+            // 出问题的源排最前，其次按失败次数
+            int byState = Integer.compare(stateRank(right.getState()), stateRank(left.getState()));
+            return byState != 0 ? byState : Integer.compare(right.getFailureCount(), left.getFailureCount());
+        });
         return stats;
+    }
+
+    /**
+     * 状态排序权重，越严重越靠前
+     *
+     * @param state 状态
+     * @return 权重
+     */
+    private int stateRank(String state) {
+        if (State.BROKEN.equals(state)) {
+            return 3;
+        }
+        if (State.DEGRADED.equals(state)) {
+            return 2;
+        }
+        return State.OK.equals(state) ? 1 : 0;
+    }
+
+    /**
+     * 按最近连续失败次数给出当前状态，回答「现在是否正常」
+     *
+     * @param stat       统计
+     * @param consecutive 最近连续失败次数
+     */
+    private void fillState(SourceStatVO stat, int consecutive) {
+        stat.setConsecutiveFailures(consecutive);
+        if (consecutive >= BROKEN_AFTER) {
+            stat.setState(State.BROKEN);
+            stat.setStateNote("连续 " + consecutive + " 次失败，最近一次 " + stat.getLastFailureAt());
+            return;
+        }
+        if (consecutive > 0) {
+            stat.setState(State.DEGRADED);
+            stat.setStateNote("最近连续 " + consecutive + " 次失败，可能正在抖动或上游改版");
+            return;
+        }
+        if (stat.getLastSuccessAt() != null) {
+            stat.setState(State.OK);
+            stat.setStateNote("最近一次成功 " + stat.getLastSuccessAt());
+            return;
+        }
+        stat.setState(State.IDLE);
+        stat.setStateNote("统计区间内没有成功记录，可能是新接入或一直被限流");
     }
 
     /**
@@ -234,6 +295,35 @@ public class SourceEventRecorder {
         public static final String THROTTLED = "THROTTLED";
 
         private FailureKind() {
+        }
+    }
+
+    /**
+     * 数据源当前状态，由最近连续失败次数推断
+     */
+    public static final class State {
+
+        /**
+         * 最近一次是成功
+         */
+        public static final String OK = "OK";
+
+        /**
+         * 最近有连续失败但还没到判定失效的程度
+         */
+        public static final String DEGRADED = "DEGRADED";
+
+        /**
+         * 连续失败达阈值，视为当前不可用
+         */
+        public static final String BROKEN = "BROKEN";
+
+        /**
+         * 统计区间内没有任何成功记录
+         */
+        public static final String IDLE = "IDLE";
+
+        private State() {
         }
     }
 }

@@ -7,6 +7,7 @@ import com.lilac.adapter.http.TextFetcher;
 import com.lilac.adapter.model.FundAssetAllocationPoint;
 import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.adapter.model.FundPingzhongData;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import lombok.extern.slf4j.Slf4j;
@@ -31,6 +32,7 @@ import java.util.Map;
 public class FundPingzhongDataAdapter {
 
     private static final ZoneId CHINA_ZONE = ZoneId.of("Asia/Shanghai");
+    private static final String SOURCE = "eastmoney";
     private static final String NET_WORTH_VAR = "Data_netWorthTrend";
     private static final String AC_NET_WORTH_VAR = "Data_ACWorthTrend";
     private static final String ASSET_ALLOCATION_VAR = "Data_assetAllocation";
@@ -41,17 +43,21 @@ public class FundPingzhongDataAdapter {
 
     private final TextFetcher textFetcher;
     private final String pingzhongUrlTemplate;
+    private final SourceEventRecorder sourceEventRecorder;
 
     /**
-     * 注入取数封装与 pingzhongdata 地址模板
+     * 注入取数封装、pingzhongdata 地址模板与取数留痕
      *
      * @param textFetcher          文本取数接口
      * @param pingzhongUrlTemplate 地址模板，含 {code} 占位
+     * @param sourceEventRecorder  取数留痕，净值抓取是否正常靠它才看得见
      */
     public FundPingzhongDataAdapter(TextFetcher textFetcher,
-                                    @Value("${fund.adapter.eastmoney.fund-pingzhong-url}") String pingzhongUrlTemplate) {
+                                    @Value("${fund.adapter.eastmoney.fund-pingzhong-url}") String pingzhongUrlTemplate,
+                                    SourceEventRecorder sourceEventRecorder) {
         this.textFetcher = textFetcher;
         this.pingzhongUrlTemplate = pingzhongUrlTemplate;
+        this.sourceEventRecorder = sourceEventRecorder;
     }
 
     /**
@@ -61,7 +67,22 @@ public class FundPingzhongDataAdapter {
      * @return 解析结果
      */
     public FundPingzhongData fetch(String code) {
-        return parse(code, textFetcher.getText(pingzhongUrlTemplate.replace("{code}", code)));
+        try {
+            FundPingzhongData data = parse(code,
+                    textFetcher.getText(pingzhongUrlTemplate.replace("{code}", code)));
+            sourceEventRecorder.success(SOURCE, code);
+            return data;
+        } catch (BusinessException e) {
+            // 结构变化与「该基金无净值序列」必须分开记，前者才是改版信号
+            String kind = HttpsCodeEnum.DATA_SOURCE_BROKEN.getCode().equals(e.getCode())
+                    ? SourceEventRecorder.FailureKind.STRUCTURE
+                    : SourceEventRecorder.FailureKind.NETWORK;
+            sourceEventRecorder.failure(SOURCE, code, kind, e.getMessage());
+            throw e;
+        } catch (RuntimeException e) {
+            sourceEventRecorder.failure(SOURCE, code, SourceEventRecorder.FailureKind.NETWORK, e.getMessage());
+            throw e;
+        }
     }
 
     /**

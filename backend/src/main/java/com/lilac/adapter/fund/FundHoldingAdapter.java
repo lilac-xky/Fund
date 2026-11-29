@@ -4,6 +4,7 @@ import com.lilac.adapter.http.TextFetcher;
 import com.lilac.adapter.model.FundHoldingItem;
 import com.lilac.adapter.model.FundHoldingSnapshot;
 import com.lilac.adapter.model.HoldingKind;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import lombok.extern.slf4j.Slf4j;
@@ -27,6 +28,7 @@ import java.util.regex.Pattern;
 @Component
 public class FundHoldingAdapter {
 
+    private static final String SOURCE = "eastmoney";
     private static final String BOX_MARKER = "<div class='boxitem w790'>";
     private static final Pattern BOX_SPLIT = Pattern.compile(BOX_MARKER, Pattern.LITERAL);
     private static final String BOX_END = "</div></div>";
@@ -45,20 +47,24 @@ public class FundHoldingAdapter {
     private final TextFetcher textFetcher;
     private final String holdingUrlTemplate;
     private final String referer;
+    private final SourceEventRecorder sourceEventRecorder;
 
     /**
-     * 注入取数封装、持仓地址模板与必带的 Referer
+     * 注入取数封装、持仓地址模板、必带的 Referer 与取数留痕
      *
      * @param textFetcher        文本取数接口
      * @param holdingUrlTemplate 地址模板，含 {kind}、{code}、{year}、{month}
      * @param referer            fundf10 接口不带 Referer 会返回 404
+     * @param sourceEventRecorder 取数留痕
      */
     public FundHoldingAdapter(TextFetcher textFetcher,
                               @Value("${fund.adapter.eastmoney.fund-holding-url}") String holdingUrlTemplate,
-                              @Value("${fund.adapter.eastmoney.referer}") String referer) {
+                              @Value("${fund.adapter.eastmoney.referer}") String referer,
+                              SourceEventRecorder sourceEventRecorder) {
         this.textFetcher = textFetcher;
         this.holdingUrlTemplate = holdingUrlTemplate;
         this.referer = referer;
+        this.sourceEventRecorder = sourceEventRecorder;
     }
 
     /**
@@ -75,12 +81,57 @@ public class FundHoldingAdapter {
                 .replace("{code}", code)
                 .replace("{year}", String.valueOf(today.getYear()))
                 .replace("{month}", String.valueOf(latestQuarterEnd(today).getMonthValue()));
-        String text = textFetcher.getText(url, StandardCharsets.UTF_8, Map.of("Referer", referer));
-        List<FundHoldingSnapshot> snapshots = parseAll(code, kind, text);
+        List<FundHoldingSnapshot> snapshots;
+        try {
+            snapshots = parseAll(code, kind, fetch(url));
+        } catch (BusinessException e) {
+            recordFailure(code, kind, e);
+            throw e;
+        } catch (RuntimeException e) {
+            sourceEventRecorder.failure(SOURCE, target(code, kind),
+                    SourceEventRecorder.FailureKind.NETWORK, e.getMessage());
+            throw e;
+        }
         snapshots.forEach(snapshot -> log.info("{}解析完成 code={} 期次={} 截止={} 行数={} 合计={}%",
                 kind.getTitle(), code, snapshot.getPeriod(), snapshot.getCutoffDate(),
                 snapshot.getItems().size(), snapshot.totalWeight()));
+        sourceEventRecorder.success(SOURCE, target(code, kind));
         return snapshots;
+    }
+
+    /**
+     * 按报告期取自己的留痕目标名，股票与债券分开统计否则看不出是哪一类在失败
+     *
+     * @param code 6 位基金代码
+     * @param kind 股票或债券
+     * @return 留痕目标
+     */
+    private String target(String code, HoldingKind kind) {
+        return code + ":" + kind.getType();
+    }
+
+    /**
+     * 按异常类型区分「上游改版」与「该基金确无此类持仓」
+     *
+     * @param code 6 位基金代码
+     * @param kind 股票或债券
+     * @param e    异常
+     */
+    private void recordFailure(String code, HoldingKind kind, BusinessException e) {
+        String kindOfFailure = HttpsCodeEnum.DATA_SOURCE_BROKEN.getCode().equals(e.getCode())
+                ? SourceEventRecorder.FailureKind.STRUCTURE
+                : SourceEventRecorder.FailureKind.NETWORK;
+        sourceEventRecorder.failure(SOURCE, target(code, kind), kindOfFailure, e.getMessage());
+    }
+
+    /**
+     * 取回原始响应，统一带上 Referer
+     *
+     * @param url 请求地址
+     * @return 响应文本
+     */
+    private String fetch(String url) {
+        return textFetcher.getText(url, StandardCharsets.UTF_8, Map.of("Referer", referer));
     }
 
     /**
@@ -98,8 +149,7 @@ public class FundHoldingAdapter {
                 .replace("{code}", code)
                 .replace("{year}", String.valueOf(quarterEnd.getYear()))
                 .replace("{month}", String.valueOf(quarterEnd.getMonthValue()));
-        String text = textFetcher.getText(url, StandardCharsets.UTF_8, Map.of("Referer", referer));
-        return parseAll(code, kind, text);
+        return parseAll(code, kind, fetch(url));
     }
 
     /**

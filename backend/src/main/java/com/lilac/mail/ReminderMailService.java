@@ -1,5 +1,6 @@
 package com.lilac.mail;
 
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.domain.vo.CalibrationResultVO;
 import com.lilac.domain.vo.EstimateBatchVO;
 import com.lilac.enums.SendPoint;
@@ -19,6 +20,7 @@ import java.util.List;
 public class ReminderMailService implements ReminderMailPort {
 
     private static final int RESEND_LIMIT = 5;
+    private static final String SOURCE = "smtp";
 
     private final MailProperties mailProperties;
 
@@ -32,6 +34,8 @@ public class ReminderMailService implements ReminderMailPort {
 
     private final MailArchive archive;
 
+    private final SourceEventRecorder sourceEventRecorder;
+
     /**
      * 注入邮件链路的全部环节，任何一个环节失败都按发送失败处理
      *
@@ -41,16 +45,19 @@ public class ReminderMailService implements ReminderMailPort {
      * @param mailSender       SMTP 发送
      * @param settingsResolver SMTP 参数解析
      * @param archive          失败留存
+     * @param sourceEventRecorder 发送留痕，健康页要能看到「邮件通道现在通不通」
      */
     public ReminderMailService(MailProperties mailProperties, MailContentBuilder contentBuilder,
                                MailRenderer renderer, SmtpMailSender mailSender,
-                               SmtpSettingsResolver settingsResolver, MailArchive archive) {
+                               SmtpSettingsResolver settingsResolver, MailArchive archive,
+                               SourceEventRecorder sourceEventRecorder) {
         this.mailProperties = mailProperties;
         this.contentBuilder = contentBuilder;
         this.renderer = renderer;
         this.mailSender = mailSender;
         this.settingsResolver = settingsResolver;
         this.archive = archive;
+        this.sourceEventRecorder = sourceEventRecorder;
     }
 
     /**
@@ -89,9 +96,12 @@ public class ReminderMailService implements ReminderMailPort {
             mailSender.send(settings, subject, html, text);
             // 发出去之后才标记，发送失败时这些失败件要留到下次继续补
             archive.markResent(pending);
+            sourceEventRecorder.success(SOURCE, point.name());
             log.info("时点提醒已发送 {} {} 收件人 {} 个 补发 {} 封", point, tradeDate,
                     settings.getRecipients().size(), pending.size());
         } catch (RuntimeException e) {
+            sourceEventRecorder.failure(SOURCE, point.name(),
+                    SourceEventRecorder.FailureKind.NETWORK, reason(e));
             // 发不出去时先把内容落盘，页面上才有东西可看、下次才有东西可补发
             String path = archive.save(tradeDate, point, "failed", subject, html, text);
             log.warn("时点提醒发送失败 {} {}：{}，内容留存 {}", point, tradeDate, e.getMessage(), path);

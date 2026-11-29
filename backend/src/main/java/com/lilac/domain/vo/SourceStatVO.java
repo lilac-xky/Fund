@@ -58,5 +58,30 @@ public class SourceStatVO implements Serializable {
      */
     private LocalDateTime lastHappenedAt;
 
+    /**
+     * 最近一次成功时间，用于回答「这个源现在还是通的吗」
+     */
+    private LocalDateTime lastSuccessAt;
+
+    /**
+     * 最近一次真失败时间
+     */
+    private LocalDateTime lastFailureAt;
+
+    /**
+     * 从最近一次成功算起的连续失败次数，0 表示最近一次就是成功
+     */
+    private Integer consecutiveFailures;
+
+    /**
+     * 当前状态 OK / DEGRADED / BROKEN / IDLE
+     */
+    private String state;
+
+    /**
+     * 状态说明，直接显示在页面上
+     */
+    private String stateNote;
+
     private static final long serialVersionUID = 1L;
 }

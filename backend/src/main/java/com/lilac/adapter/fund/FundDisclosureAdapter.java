@@ -5,6 +5,7 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.lilac.adapter.http.TextFetcher;
 import com.lilac.adapter.model.FundReportDisclosure;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import lombok.extern.slf4j.Slf4j;
@@ -28,6 +29,7 @@ import java.util.regex.Pattern;
 @Component
 public class FundDisclosureAdapter {
 
+    private static final String SOURCE = "eastmoney";
     private static final Pattern QUARTER_REPORT = Pattern.compile("第([1-4])季度报告");
     private static final String MID_YEAR_REPORT = "中期报告";
     private static final String ANNUAL_REPORT = "年度报告";
@@ -40,20 +42,24 @@ public class FundDisclosureAdapter {
     private final TextFetcher textFetcher;
     private final String announcementUrlTemplate;
     private final String referer;
+    private final SourceEventRecorder sourceEventRecorder;
 
     /**
-     * 注入取数封装、公告地址模板与必带的 Referer
+     * 注入取数封装、公告地址模板、必带的 Referer 与取数留痕
      *
      * @param textFetcher             文本取数接口
      * @param announcementUrlTemplate 地址模板，含 {code}
      * @param referer                 公告接口不带 Referer 会返回空数据
+     * @param sourceEventRecorder     取数留痕
      */
     public FundDisclosureAdapter(TextFetcher textFetcher,
                                  @Value("${fund.adapter.eastmoney.fund-announcement-url}") String announcementUrlTemplate,
-                                 @Value("${fund.adapter.eastmoney.referer}") String referer) {
+                                 @Value("${fund.adapter.eastmoney.referer}") String referer,
+                                 SourceEventRecorder sourceEventRecorder) {
         this.textFetcher = textFetcher;
         this.announcementUrlTemplate = announcementUrlTemplate;
         this.referer = referer;
+        this.sourceEventRecorder = sourceEventRecorder;
     }
 
     /**
@@ -64,8 +70,21 @@ public class FundDisclosureAdapter {
      */
     public List<FundReportDisclosure> fetchRegularReports(String code) {
         String url = announcementUrlTemplate.replace("{code}", code);
-        String text = textFetcher.getText(url, StandardCharsets.UTF_8, Map.of("Referer", referer));
-        return parse(code, text);
+        try {
+            List<FundReportDisclosure> reports =
+                    parse(code, textFetcher.getText(url, StandardCharsets.UTF_8, Map.of("Referer", referer)));
+            sourceEventRecorder.success(SOURCE, code);
+            return reports;
+        } catch (BusinessException e) {
+            String kind = HttpsCodeEnum.DATA_SOURCE_BROKEN.getCode().equals(e.getCode())
+                    ? SourceEventRecorder.FailureKind.STRUCTURE
+                    : SourceEventRecorder.FailureKind.NETWORK;
+            sourceEventRecorder.failure(SOURCE, code, kind, e.getMessage());
+            throw e;
+        } catch (RuntimeException e) {
+            sourceEventRecorder.failure(SOURCE, code, SourceEventRecorder.FailureKind.NETWORK, e.getMessage());
+            throw e;
+        }
     }
 
     /**

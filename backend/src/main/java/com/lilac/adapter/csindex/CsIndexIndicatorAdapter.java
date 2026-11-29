@@ -4,6 +4,7 @@ import com.lilac.adapter.http.BinaryFetcher;
 import com.lilac.adapter.http.BinaryResponse;
 import com.lilac.adapter.model.IndexDividendPoint;
 import com.lilac.adapter.model.IndexDividendSnapshot;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import lombok.extern.slf4j.Slf4j;
@@ -33,6 +34,7 @@ import java.util.Map;
 @Component
 public class CsIndexIndicatorAdapter {
 
+    private static final String SOURCE = "csindex";
     private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.BASIC_ISO_DATE;
     private static final String DATE_COLUMN = "日期";
     private static final String CODE_COLUMN = "指数代码";
@@ -46,17 +48,21 @@ public class CsIndexIndicatorAdapter {
 
     private final BinaryFetcher binaryFetcher;
     private final String indicatorUrlTemplate;
+    private final SourceEventRecorder sourceEventRecorder;
 
     /**
-     * 注入二进制取数接口与估值文件地址模板
+     * 注入二进制取数接口、估值文件地址模板与取数留痕
      *
      * @param binaryFetcher         二进制取数接口
      * @param indicatorUrlTemplate  地址模板，含 {code}
+     * @param sourceEventRecorder   取数留痕，这个源没有备用，健康度是唯一预警手段
      */
     public CsIndexIndicatorAdapter(BinaryFetcher binaryFetcher,
-                                   @Value("${fund.adapter.csindex.indicator-url}") String indicatorUrlTemplate) {
+                                   @Value("${fund.adapter.csindex.indicator-url}") String indicatorUrlTemplate,
+                                   SourceEventRecorder sourceEventRecorder) {
         this.binaryFetcher = binaryFetcher;
         this.indicatorUrlTemplate = indicatorUrlTemplate;
+        this.sourceEventRecorder = sourceEventRecorder;
     }
 
     /**
@@ -67,7 +73,33 @@ public class CsIndexIndicatorAdapter {
      */
     public IndexDividendSnapshot fetch(String indexCode) {
         String url = indicatorUrlTemplate.replace("{code}", indexCode);
-        BinaryResponse response = binaryFetcher.fetch(url, Map.of());
+        try {
+            IndexDividendSnapshot snapshot = parseResponse(indexCode, binaryFetcher.fetch(url, Map.of()));
+            if (snapshot == null) {
+                // 官网未收录该指数属标的自身问题，与上游改版分开记
+                sourceEventRecorder.failure(SOURCE, indexCode,
+                        SourceEventRecorder.FailureKind.NO_DATA, "中证官网未收录该指数");
+                return null;
+            }
+            sourceEventRecorder.success(SOURCE, indexCode);
+            return snapshot;
+        } catch (BusinessException e) {
+            sourceEventRecorder.failure(SOURCE, indexCode, SourceEventRecorder.FailureKind.STRUCTURE, e.getMessage());
+            throw e;
+        } catch (RuntimeException e) {
+            sourceEventRecorder.failure(SOURCE, indexCode, SourceEventRecorder.FailureKind.NETWORK, e.getMessage());
+            throw e;
+        }
+    }
+
+    /**
+     * 校验响应格式后解析，格式不是老式 .xls 时抛结构变化
+     *
+     * @param indexCode 指数代码
+     * @param response  二进制响应
+     * @return 快照，官网未收录时返回 null
+     */
+    private IndexDividendSnapshot parseResponse(String indexCode, BinaryResponse response) {
         String contentType = response.getContentType() == null ? "" : response.getContentType();
         if (!response.ok()) {
             // 国证系列（如 399321）不在覆盖范围，返回 404 与一张 JPEG，属预期情况

@@ -4,6 +4,7 @@ import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONUtil;
 import com.lilac.adapter.http.TextFetcher;
 import com.lilac.adapter.model.FundCatalogItem;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import lombok.extern.slf4j.Slf4j;
@@ -20,23 +21,29 @@ import java.util.List;
 @Component
 public class FundCatalogAdapter {
 
+    private static final String SOURCE = "eastmoney";
+    private static final String TARGET = "fund-catalog";
     private static final String ARRAY_START = "[";
     private static final String ARRAY_END = "]";
     private static final int EXPECTED_COLUMNS = 5;
 
     private final TextFetcher textFetcher;
     private final String universeUrl;
+    private final SourceEventRecorder sourceEventRecorder;
 
     /**
-     * 注入取数封装与全集地址
+     * 注入取数封装、全集地址与取数留痕
      *
      * @param textFetcher 文本取数接口
      * @param universeUrl 基金全集 JS 地址
+     * @param sourceEventRecorder 取数留痕
      */
     public FundCatalogAdapter(TextFetcher textFetcher,
-                              @Value("${fund.adapter.eastmoney.fund-universe-url}") String universeUrl) {
+                              @Value("${fund.adapter.eastmoney.fund-universe-url}") String universeUrl,
+                              SourceEventRecorder sourceEventRecorder) {
         this.textFetcher = textFetcher;
         this.universeUrl = universeUrl;
+        this.sourceEventRecorder = sourceEventRecorder;
     }
 
     /**
@@ -45,8 +52,19 @@ public class FundCatalogAdapter {
      * @return 基金全集数组
      */
     public List<FundCatalogItem> fetchAll() {
-        List<FundCatalogItem> items = parse(textFetcher.getText(universeUrl));
+        List<FundCatalogItem> items;
+        try {
+            items = parse(textFetcher.getText(universeUrl));
+        } catch (RuntimeException e) {
+            String kind = e instanceof BusinessException business
+                    && HttpsCodeEnum.DATA_SOURCE_BROKEN.getCode().equals(business.getCode())
+                    ? SourceEventRecorder.FailureKind.STRUCTURE
+                    : SourceEventRecorder.FailureKind.NETWORK;
+            sourceEventRecorder.failure(SOURCE, TARGET, kind, e.getMessage());
+            throw e;
+        }
         log.info("基金全集拉取完成，共 {} 条", items.size());
+        sourceEventRecorder.success(SOURCE, TARGET);
         return items;
     }
 
