@@ -56,6 +56,14 @@
                 失败率只统计「结构变化 / 被限流 / 网络失败」这类源自身的问题；
                 「无数据」是标的本身取不到（指数在另一个市场、停牌、场外基金没有日线），
                 单独计数，不进入失败率。备用源只在前一个源取不到时才被调用， 所以它的样本天然偏少。
+                判断「现在是否正常」看状态徽标：以最近一次成功为界，连续失败 3 次判为当前不可用。
+              </AppAlert>
+
+              <AppAlert kind="info" title="净值抓取也在这里看">
+                eastmoney
+                一行覆盖基金全集、历史净值、季末持仓与公告披露，净值「有时抓不到」会直接记在
+                这一行的失败明细里，按标的代码区分来源（净值用 6 位基金代码，持仓带 :jjcc / :zqcc
+                后缀）。 smtp 一行是邮件通道本身的成败，四个时点各记一条。
               </AppAlert>
 
               <AppGroup
@@ -92,14 +100,20 @@
                       </span>
                     </div>
                     <div class="app-src__state">
-                      <span v-if="trouble(row)" class="app-src__badge">失败率偏高</span>
                       <span
-                        v-else-if="(row.failureCount ?? 0) > 0"
-                        class="app-src__badge app-src__badge--mild"
+                        class="app-src__badge"
+                        :class="`app-src__badge--${(row.state ?? 'IDLE').toLowerCase()}`"
                       >
-                        有失败
+                        {{ stateText(row.state) }}
                       </span>
-                      <span v-else class="app-src__badge app-src__badge--ok">正常</span>
+                      <span v-if="row.stateNote" class="app-src__sub">{{ row.stateNote }}</span>
+                    </div>
+                    <div class="app-src__times">
+                      <span>最近成功 {{ when(row.lastSuccessAt) }}</span>
+                      <span v-if="row.consecutiveFailures"
+                        >连续失败 {{ row.consecutiveFailures }} 次</span
+                      >
+                      <span v-if="row.lastFailureAt">最近失败 {{ when(row.lastFailureAt) }}</span>
                     </div>
                     <ul v-if="row.failures?.length" class="app-src__why">
                       <li v-for="kind in row.failures" :key="kind">{{ kindText(kind) }}</li>
@@ -247,12 +261,16 @@ async function load(): Promise<void> {
 }
 
 /**
- * 是否判为失败率偏高，样本不足时不下结论
+ * 是否判为有问题：当前不可用，或失败率偏高；样本不足时不下失败率结论
  *
  * @param row 统计
- * @returns 偏高返回 true
+ * @returns 有问题返回 true
  */
 function trouble(row: API.SourceStatVO): boolean {
+  // 连续失败已达后端阈值时直接算严重，不必等样本量攒够
+  if (row.state === 'BROKEN') {
+    return true
+  }
   if ((row.totalCount ?? 0) < MIN_SAMPLES) {
     return false
   }
@@ -289,6 +307,40 @@ function kindText(kind?: string): string {
     default:
       return kind ?? '未知'
   }
+}
+
+/**
+ * 数据源当前状态的中文，OK / DEGRADED / BROKEN / IDLE
+ *
+ * @param state 状态代码
+ * @returns 中文说明
+ */
+function stateText(state?: string): string {
+  switch (state) {
+    case 'OK':
+      return '当前正常'
+    case 'DEGRADED':
+      return '近期抖动'
+    case 'BROKEN':
+      return '当前不可用'
+    case 'IDLE':
+      return '无成功记录'
+    default:
+      return '状态未知'
+  }
+}
+
+/**
+ * 时间显示到分，空值给破折号
+ *
+ * @param value 时间文本
+ * @returns 文本
+ */
+function when(value?: string | null): string {
+  if (!value) {
+    return '—'
+  }
+  return value.replace('T', ' ').slice(5, 16)
 }
 
 /**
@@ -353,6 +405,9 @@ onMounted(load)
 }
 
 .app-src__state {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   margin-top: 4px;
 }
 
@@ -364,13 +419,33 @@ onMounted(load)
   color: var(--dn);
 }
 
-.app-src__badge--mild {
+/* 后端四态各自的配色，颜色沿用既有语义变量 */
+.app-src__badge--ok {
   background: var(--acc-soft);
   color: var(--acc);
 }
 
-.app-src__badge--ok {
+.app-src__badge--degraded {
+  background: var(--acc-soft);
+  color: var(--acc);
+}
+
+.app-src__badge--broken {
+  background: var(--dn-soft);
+  color: var(--dn);
+}
+
+.app-src__badge--idle {
   background: var(--group-bg);
+  color: var(--t3);
+}
+
+.app-src__times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 3px;
+  font-size: 11.5px;
   color: var(--t3);
 }
 

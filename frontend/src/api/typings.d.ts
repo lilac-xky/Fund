@@ -326,6 +326,8 @@ declare namespace API {
     intervalLow?: number
     /** 当时区间上限，百分点 */
     intervalHigh?: number
+    /** 当时内部点估计，百分点；B 档专用，只供区间残差统计 */
+    centerChange?: number
     /** 当时区间宽度，百分点 */
     intervalWidth?: number
     /** 校准后的滚动档位 */
@@ -785,6 +787,8 @@ declare namespace API {
     directionHit?: boolean
     /** 实际值是否落在所给区间内，混合型统计用 */
     inInterval?: boolean
+    /** 当时内部点估计，百分点；B 档专用，只供区间残差统计 */
+    centerChange?: number
     /** 所给区间宽度，百分点 */
     intervalWidth?: number
     /** 重仓股披露期 */
@@ -2823,6 +2827,16 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     failureTargets?: SourceFailureTargetVO[]
     /** 最近一次事件时间 */
     lastHappenedAt?: string
+    /** 最近一次成功时间，用于回答「这个源现在还是通的吗」 */
+    lastSuccessAt?: string
+    /** 最近一次真失败时间 */
+    lastFailureAt?: string
+    /** 从最近一次成功算起的连续失败次数，0 表示最近一次就是成功 */
+    consecutiveFailures?: number
+    /** 当前状态 OK / DEGRADED / BROKEN / IDLE */
+    state?: string
+    /** 状态说明，直接显示在页面上 */
+    stateNote?: string
   }
 
   type StrategyParamVO = {
