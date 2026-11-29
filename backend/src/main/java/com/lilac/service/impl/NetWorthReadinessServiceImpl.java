@@ -1,12 +1,12 @@
 package com.lilac.service.impl;
 
-import com.lilac.config.TaskProperties;
 import com.lilac.domain.dto.variety.VarietyQueryRequest;
 import com.lilac.domain.vo.EstimateSnapshotVO;
 import com.lilac.domain.vo.VarietyVO;
 import com.lilac.engine.model.NetWorthReadiness;
 import com.lilac.service.EstimateSnapshotService;
 import com.lilac.service.FundNetWorthService;
+import com.lilac.service.FundSnapshotService;
 import com.lilac.service.NetWorthReadinessService;
 import com.lilac.service.VarietyService;
 import jakarta.annotation.Resource;
@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 晚间净值就绪判定实现，只把当日真的给出过预估的基金算作「该出净值」的对象
@@ -29,11 +30,24 @@ import java.util.Set;
 @Service
 public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
 
+    /**
+     * 晚间发信的截止时刻兜底值，配置缺省时用 23:00
+     */
+    private static final String DEFAULT_DEADLINE = "23:00";
+
+    /**
+     * 同一只基金两次向上游刷新的最小间隔，秒；必须小于重试 cron 间隔，否则重试会被节流吞掉
+     */
+    private static final long REFRESH_INTERVAL_SECONDS = 300;
+
     @Resource
     private EstimateSnapshotService estimateSnapshotService;
 
     @Resource
     private FundNetWorthService fundNetWorthService;
+
+    @Resource
+    private FundSnapshotService fundSnapshotService;
 
     @Resource
     private VarietyService varietyService;
@@ -42,9 +56,9 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
     private com.lilac.config.TaskProperties taskProperties;
 
     /**
-     * 晚间发信的截止时刻兜底值，配置缺省时用 23:00
+     * 上次向上游刷新净值的时刻，按基金代码记，用于节流
      */
-    private static final String DEFAULT_DEADLINE = "23:00";
+    private final Map<String, Long> lastRefreshedAt = new ConcurrentHashMap<>();
 
     /**
      * 判定净值是否已到齐，只看当日有可对照预估的基金；本来就无法预估的一律不参与等待
@@ -55,6 +69,19 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
      */
     @Override
     public NetWorthReadiness check(LocalDate tradeDate, LocalDateTime now) {
+        return check(tradeDate, now, false);
+    }
+
+    /**
+     * 判定净值是否已到齐，refresh 为真时先主动刷新净值再判定
+     *
+     * @param tradeDate 交易日
+     * @param now       当前时刻
+     * @param refresh   是否先向上游刷新净值
+     * @return 就绪判定
+     */
+    @Override
+    public NetWorthReadiness check(LocalDate tradeDate, LocalDateTime now, boolean refresh) {
         NetWorthReadiness readiness = new NetWorthReadiness();
         Map<String, EstimateSnapshotVO> snapshots = evaluableSnapshots(tradeDate);
         readiness.setExpectedCount(snapshots.size());
@@ -66,12 +93,41 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
             return readiness;
         }
         Map<String, VarietyVO> varietyMap = varietyMap(snapshots.keySet());
-        List<NetWorthReadiness.Pending> pending = new ArrayList<>();
+        List<VarietyVO> targets = new ArrayList<>(varietyMap.size());
         for (String varietyKey : snapshots.keySet()) {
             VarietyVO variety = varietyMap.get(varietyKey);
-            if (variety == null || variety.getVarietyCode() == null || variety.getVarietyCode().isBlank()) {
-                continue;
+            if (variety != null && variety.getVarietyCode() != null && !variety.getVarietyCode().isBlank()) {
+                targets.add(variety);
             }
+        }
+        List<NetWorthReadiness.Pending> pending = collectPending(targets, tradeDate);
+        boolean deadlineReached = deadlineReached(tradeDate, now);
+        if (refresh && !pending.isEmpty() && !deadlineReached) {
+            // 只补还缺的那几只，已到截止就不再打上游，避免白白被限流
+            int refreshed = refreshNetWorths(pending);
+            if (refreshed > 0) {
+                pending = collectPending(targets, tradeDate);
+            }
+        }
+        readiness.setArrivedCount(targets.size() - pending.size());
+        readiness.setPending(pending);
+        readiness.setReady(pending.isEmpty() || deadlineReached);
+        // 已过截止时刻就不再阻塞，否则一只长期停牌的基金会把整封邮件永远拖住
+        readiness.setShouldWait(pending.isEmpty() ? false : !deadlineReached);
+        readiness.setNote(noteOf(readiness, deadlineReached));
+        return readiness;
+    }
+
+    /**
+     * 逐只比对库内最新净值日期，找出还没到当日的基金
+     *
+     * @param targets   待判定基金
+     * @param tradeDate 交易日
+     * @return 未出净值的基金
+     */
+    private List<NetWorthReadiness.Pending> collectPending(List<VarietyVO> targets, LocalDate tradeDate) {
+        List<NetWorthReadiness.Pending> pending = new ArrayList<>();
+        for (VarietyVO variety : targets) {
             LocalDate latest = latestNetWorthDate(variety.getVarietyCode());
             if (latest != null && !latest.isBefore(tradeDate)) {
                 continue;
@@ -82,14 +138,48 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
             item.setLatestDate(latest == null ? null : latest.toString());
             pending.add(item);
         }
-        readiness.setArrivedCount(snapshots.size() - pending.size());
-        readiness.setPending(pending);
-        boolean deadlineReached = deadlineReached(now);
-        readiness.setReady(pending.isEmpty() || deadlineReached);
-        // 已过截止时刻就不再阻塞，否则一只长期停牌的基金会把整封邮件永远拖住
-        readiness.setShouldWait(pending.isEmpty() ? false : !deadlineReached);
-        readiness.setNote(noteOf(readiness, deadlineReached));
-        return readiness;
+        return pending;
+    }
+
+    /**
+     * 主动向上游刷新仍未出净值的基金，按代码节流，单只失败只告警不影响判定
+     *
+     * @param pending 未出净值的基金
+     * @return 成功刷新的只数
+     */
+    private int refreshNetWorths(List<NetWorthReadiness.Pending> pending) {
+        pruneThrottle();
+        int refreshed = 0;
+        long nowMillis = System.currentTimeMillis();
+        for (NetWorthReadiness.Pending item : pending) {
+            String code = item.getCode();
+            Long last = lastRefreshedAt.get(code);
+            if (last != null && nowMillis - last < REFRESH_INTERVAL_SECONDS * 1000) {
+                continue;
+            }
+            // 先占位再请求，避免并发重试同时打上游
+            lastRefreshedAt.put(code, nowMillis);
+            try {
+                if (fundSnapshotService.refreshNetWorth(code) >= 0) {
+                    refreshed++;
+                }
+            } catch (RuntimeException e) {
+                // 单只刷新失败不阻断判定，缺口原因里会写明仍取不到
+                log.warn("晚间判定前刷新净值失败 code={}：{}", code, e.getMessage());
+            }
+        }
+        if (refreshed > 0) {
+            log.info("晚间判定前刷新净值完成，{} 只", refreshed);
+        }
+        return refreshed;
+    }
+
+    /**
+     * 移除过期的刷新节流记录，避免长期驻留
+     */
+    private void pruneThrottle() {
+        long expired = System.currentTimeMillis() - REFRESH_INTERVAL_SECONDS * 1000;
+        lastRefreshedAt.entrySet().removeIf(entry -> entry.getValue() < expired);
     }
 
     /**
@@ -112,20 +202,33 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
     }
 
     /**
-     * 判断是否已到截止时刻，解析失败时按已到处理，宁可早发也不永远不发
+     * 判断是否已过该交易日的截止时刻；跨过零点后视为已过，否则前一天的邮件会被永远拖住
      *
-     * @param now 当前时刻
+     * @param tradeDate 待判定交易日
+     * @param now       当前时刻
      * @return 已到截止返回 true
      */
-    private boolean deadlineReached(LocalDateTime now) {
-        LocalTime limit;
-        try {
-            limit = LocalTime.parse(deadline());
-        } catch (RuntimeException e) {
-            log.warn("晚间截止时刻配置非法，按已到截止处理：{}", deadline());
+    private boolean deadlineReached(LocalDate tradeDate, LocalDateTime now) {
+        if (tradeDate == null || now.toLocalDate().isAfter(tradeDate)) {
+            // 已经是次日，前一天的截止时刻早已过去，不能再以「等待中」阻塞
             return true;
         }
-        return !now.toLocalTime().isBefore(limit);
+        LocalTime limit = deadlineTime();
+        return limit == null || !now.toLocalTime().isBefore(limit);
+    }
+
+    /**
+     * 取晚间截止时刻，配置非法时返回 null 表示不设截止
+     *
+     * @return 截止时刻
+     */
+    private LocalTime deadlineTime() {
+        try {
+            return LocalTime.parse(deadline());
+        } catch (RuntimeException e) {
+            log.warn("晚间截止时刻配置非法，按已到截止处理：{}", deadline());
+            return null;
+        }
     }
 
     /**
@@ -134,7 +237,7 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
      * @return HH:mm 文本
      */
     private String deadline() {
-        TaskProperties.PointProperties evening =
+        com.lilac.config.TaskProperties.PointProperties evening =
                 taskProperties.getPoints() == null ? null : taskProperties.getPoints().get("EVENING");
         String configured = evening == null ? null : evening.getDeadline();
         return configured == null || configured.isBlank() ? DEFAULT_DEADLINE : configured.trim();

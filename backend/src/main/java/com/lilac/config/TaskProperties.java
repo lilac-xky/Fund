@@ -53,9 +53,9 @@ public class TaskProperties {
     private String sweepCron = "0 5 * * * *";
 
     /**
-     * 晚间净值重试 cron，夜间反复检查净值是否到齐，齐了立刻发信
+     * 晚间净值重试 cron，夜间反复检查净值是否到齐，齐了立刻发信；须覆盖到晚间截止时刻
      */
-    private String eveningRetryCron = "0 */10 20-22 * * MON-FRI";
+    private String eveningRetryCron = "0 */10 20-23 * * MON-FRI";
 
     /**
      * 股息率刷新 cron，红利加减仓依赖指数股息率，过期就取不到数

@@ -174,10 +174,23 @@ public class TaskOrchestrator {
      * @return 本次应当延后返回 true
      */
     private boolean shouldDeferEvening(SendPoint point, LocalDateTime now, LocalDate date) {
+        return shouldDeferEvening(point, now, date, false);
+    }
+
+    /**
+     * 按指定交易日判断晚间是否该延后，refresh 决定是否先主动向上游刷新净值
+     *
+     * @param point   时点
+     * @param now     当前时刻
+     * @param date    待判定交易日
+     * @param refresh 是否先刷新净值
+     * @return 本次应当延后返回 true
+     */
+    private boolean shouldDeferEvening(SendPoint point, LocalDateTime now, LocalDate date, boolean refresh) {
         if (point != SendPoint.EVENING) {
             return false;
         }
-        NetWorthReadiness readiness = netWorthReadinessService.check(date, now);
+        NetWorthReadiness readiness = netWorthReadinessService.check(date, now, refresh);
         if (readiness.isReady()) {
             return false;
         }
@@ -188,13 +201,21 @@ public class TaskOrchestrator {
     }
 
     /**
-     * 晚间净值重试，净值到齐就补发当晚那封，未到齐则继续等
+     * 晚间净值重试，先主动刷新净值，到齐就补发当晚那封，未到齐则继续等
      */
     public void retryEvening() {
+        retryEveningAt(now());
+    }
+
+    /**
+     * 按给定时刻执行晚间重试，抽出来供用例在固定交易日验证刷新与补发路径
+     *
+     * @param now 触发时刻
+     */
+    public void retryEveningAt(LocalDateTime now) {
         if (!timerActive()) {
             return;
         }
-        LocalDateTime now = now();
         LocalDate date = now.toLocalDate();
         if (!tradingCalendar.isTradingDay(date)) {
             return;
@@ -202,7 +223,8 @@ public class TaskOrchestrator {
         if (sendLedger.alreadySent(date, SendPoint.EVENING)) {
             return;
         }
-        if (shouldDeferEvening(SendPoint.EVENING, now, date)) {
+        // 库内净值往往停在昨天的抓取时刻，不主动刷新就永远判定为「未公布」
+        if (shouldDeferEvening(SendPoint.EVENING, now, date, true)) {
             return;
         }
         log.info("晚间净值已到齐，补发晚间邮件 {}", date);
@@ -389,7 +411,8 @@ public class TaskOrchestrator {
         if (!now.toLocalDate().equals(date)) {
             return null;
         }
-        NetWorthReadiness readiness = netWorthReadinessService.check(date, now);
+        // 页面查询只读库，不能因为打开调度页就打一次上游
+        NetWorthReadiness readiness = netWorthReadinessService.check(date, now, false);
         // 已到截止时刻就不再算等待，按缺口发的结论会写进留痕
         return readiness.isShouldWait() ? readiness.getNote() : null;
     }

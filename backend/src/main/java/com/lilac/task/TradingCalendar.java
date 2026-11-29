@@ -84,13 +84,13 @@ public class TradingCalendar {
     }
 
     /**
-     * 晚间净值重试的 cron，写错时退回每 10 分钟一次，避免净值到齐后要等一小时才发
+     * 晚间净值重试的 cron，写错时退回每 10 分钟一次并覆盖到 23:00，避免净值到齐后要等一小时才发
      *
      * @return 六段 cron 表达式
      */
     public String eveningRetryCron() {
         String normalized = normalizeCron("EVENING_RETRY", taskProperties.getEveningRetryCron());
-        return normalized == null ? "0 */10 20-22 * * MON-FRI" : normalized;
+        return normalized == null ? "0 */10 20-23 * * MON-FRI" : normalized;
     }
 
     /**

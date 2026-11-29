@@ -10,19 +10,39 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.SQLIntegrityConstraintViolationException;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * 基金历史净值业务实现，只写库内最大净值日期之后的新点
+ * 基金历史净值业务实现，只写库内最大净值日期之后的新点，写库对重复日期幂等
  */
 @Slf4j
 @Service
 public class FundNetWorthServiceImpl implements FundNetWorthService {
 
     private static final int BATCH_SIZE = 1000;
+    private static final String DUPLICATE_ENTRY = "Duplicate entry";
+
+    /**
+     * 按基金代码分段加锁，同一只基金的「查已有日期 + 插入」串行，避免并发撞唯一索引
+     */
+    private static final int LOCK_STRIPES = 64;
+
+    private final Object[] codeLocks = new Object[LOCK_STRIPES];
+
+    /**
+     * 初始化分段锁
+     */
+    public FundNetWorthServiceImpl() {
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            codeLocks[i] = new Object();
+        }
+    }
 
     @Resource
     private FundNetWorthMapper fundNetWorthMapper;
@@ -42,16 +62,70 @@ public class FundNetWorthServiceImpl implements FundNetWorthService {
         if (points == null || points.isEmpty()) {
             return 0;
         }
-        backfillAccumulated(fundCode, points);
-        List<FundNetWorth> rows = collectNewRows(fundCode, points);
+        // 盘中采样、持仓页刷新与晚间校准会同时抓同一只基金，必须按代码串行
+        synchronized (lockOf(fundCode)) {
+            return saveLocked(fundCode, points);
+        }
+    }
+
+    /**
+     * 取该基金代码对应的锁对象，代码按哈希落到固定分段
+     *
+     * @param fundCode 6 位基金代码
+     * @return 锁对象
+     */
+    private Object lockOf(String fundCode) {
+        int hash = fundCode == null ? 0 : Math.abs(fundCode.hashCode());
+        return codeLocks[hash % LOCK_STRIPES];
+    }
+
+    /**
+     * 在已持锁的前提下完成去重、回填与写入
+     *
+     * @param fundCode 6 位基金代码
+     * @param points   净值序列
+     * @return 实际写入行数
+     */
+    private int saveLocked(String fundCode, List<FundNetWorthPoint> points) {
+        List<FundNetWorthPoint> distinct = distinctByDate(points);
+        backfillAccumulated(fundCode, distinct);
+        List<FundNetWorth> rows = collectNewRows(fundCode, distinct);
         if (rows.isEmpty()) {
             log.info("净值无需新增 code={}", fundCode);
             return 0;
         }
-        // 首次全量有几千行，放同一事务里批量提交，避免逐条自动提交反复落盘
-        transactionTemplate.executeWithoutResult(status -> insertBatches(rows));
-        log.info("净值落库完成 code={} 新增 {} 条", fundCode, rows.size());
-        return rows.size();
+        int added;
+        try {
+            added = writeBatch(fundCode, rows);
+        } catch (RuntimeException e) {
+            if (!isDuplicateEntry(e)) {
+                throw e;
+            }
+            // 跨进程并发（多实例部署）锁挡不住，退回逐条判定插入还是更新，结果仍然收敛
+            log.warn("净值批量写入撞唯一索引，回滚后改为逐条写入 code={}：{}", fundCode, e.getMessage());
+            added = writeOneByOne(fundCode, rows);
+        }
+        log.info("净值落库完成 code={} 候选 {} 条 写入 {} 条", fundCode, rows.size(), added);
+        return added;
+    }
+
+    /**
+     * 同一日期只留一条，上游偶发同日两条（净值更正重复下发）时以靠后的为准
+     *
+     * @param points 净值序列
+     * @return 去重后按日期升序的序列
+     */
+    private List<FundNetWorthPoint> distinctByDate(List<FundNetWorthPoint> points) {
+        Map<LocalDate, FundNetWorthPoint> byDate = new LinkedHashMap<>(points.size());
+        for (FundNetWorthPoint point : points) {
+            if (point == null || point.getNetWorthDate() == null) {
+                continue;
+            }
+            byDate.put(point.getNetWorthDate(), point);
+        }
+        List<FundNetWorthPoint> distinct = new ArrayList<>(byDate.values());
+        distinct.sort(Comparator.comparing(FundNetWorthPoint::getNetWorthDate));
+        return distinct;
     }
 
     /**
@@ -156,15 +230,93 @@ public class FundNetWorthServiceImpl implements FundNetWorthService {
     }
 
     /**
-     * 分批插入，单批 1000 行避免超过驱动与库的包体上限
+     * 事务内按区间复核已有日期后批量插入，整体成功或整体回滚
      *
-     * @param rows 待插入行
+     * @param fundCode 6 位基金代码
+     * @param rows     待插入行，按日期升序
+     * @return 实际插入行数
      */
-    private void insertBatches(List<FundNetWorth> rows) {
-        for (int from = 0; from < rows.size(); from += BATCH_SIZE) {
-            int to = Math.min(from + BATCH_SIZE, rows.size());
-            fundNetWorthMapper.insertBatchSelective(rows.subList(from, to));
+    private int writeBatch(String fundCode, List<FundNetWorth> rows) {
+        Integer written = transactionTemplate.execute(status -> {
+            // 事务内重查一次已有日期，堵住收集阶段与写入阶段之间的并发缝隙
+            Map<LocalDate, Long> existing = existingIds(fundCode,
+                    rows.get(0).getNetWorthDate(), rows.get(rows.size() - 1).getNetWorthDate());
+            List<FundNetWorth> pending = rows.stream()
+                    .filter(row -> !existing.containsKey(row.getNetWorthDate()))
+                    .toList();
+            for (int from = 0; from < pending.size(); from += BATCH_SIZE) {
+                fundNetWorthMapper.insertBatchSelective(
+                        pending.subList(from, Math.min(from + BATCH_SIZE, pending.size())));
+            }
+            return pending.size();
+        });
+        return written == null ? 0 : written;
+    }
+
+    /**
+     * 逐条写入，日期已存在就更新、不存在就插入，供撞唯一索引后兜底
+     *
+     * @param fundCode 6 位基金代码
+     * @param rows     待写入行，按日期升序
+     * @return 实际写入行数
+     */
+    private int writeOneByOne(String fundCode, List<FundNetWorth> rows) {
+        Integer written = transactionTemplate.execute(status -> {
+            Map<LocalDate, Long> existing = existingIds(fundCode,
+                    rows.get(0).getNetWorthDate(), rows.get(rows.size() - 1).getNetWorthDate());
+            int count = 0;
+            for (FundNetWorth row : rows) {
+                Long id = existing.get(row.getNetWorthDate());
+                if (id == null) {
+                    count += fundNetWorthMapper.insertSelective(row);
+                    continue;
+                }
+                row.setId(id);
+                count += fundNetWorthMapper.update(row);
+            }
+            return count;
+        });
+        return written == null ? 0 : written;
+    }
+
+    /**
+     * 取指定日期区间内已入库的日期与主键，区间只覆盖本次待写范围
+     *
+     * @param fundCode 6 位基金代码
+     * @param from     起始日期，含
+     * @param to       截止日期，含
+     * @return 日期到主键的映射
+     */
+    private Map<LocalDate, Long> existingIds(String fundCode, LocalDate from, LocalDate to) {
+        Map<LocalDate, Long> ids = new LinkedHashMap<>();
+        fundNetWorthMapper.selectListByQuery(QueryWrapper.create()
+                        .select(FundNetWorth::getId, FundNetWorth::getNetWorthDate)
+                        .eq(FundNetWorth::getFundCode, fundCode)
+                        .ge(FundNetWorth::getNetWorthDate, from)
+                        .le(FundNetWorth::getNetWorthDate, to))
+                .forEach(row -> ids.put(row.getNetWorthDate(), row.getId()));
+        return ids;
+    }
+
+    /**
+     * 判断异常链里是否为唯一索引冲突，只有它才值得降级重写
+     *
+     * @param e 异常
+     * @return 重复键返回 true
+     */
+    private boolean isDuplicateEntry(Throwable e) {
+        Throwable current = e;
+        while (current != null) {
+            if (current instanceof SQLIntegrityConstraintViolationException) {
+                return true;
+            }
+            String message = current.getMessage();
+            if (message != null && message.contains(DUPLICATE_ENTRY)) {
+                return true;
+            }
+            current = current.getCause() == current ? null : current.getCause();
         }
+        return false;
     }
 
     /**
