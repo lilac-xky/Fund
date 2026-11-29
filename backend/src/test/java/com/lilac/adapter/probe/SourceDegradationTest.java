@@ -8,9 +8,12 @@ import com.lilac.adapter.model.MarketSymbol;
 import com.lilac.adapter.model.MarketHistory;
 import com.lilac.adapter.model.MarketBar;
 import com.lilac.adapter.quote.QuoteSource;
+import com.lilac.domain.entity.SourceEventRecord;
 import com.lilac.domain.vo.DegradationRowVO;
+import com.lilac.domain.vo.SourceStatVO;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
+import com.lilac.mapper.SourceEventMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -18,6 +21,7 @@ import org.mockito.ArgumentMatchers;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -163,6 +167,75 @@ class SourceDegradationTest {
         });
         assertThat(rows).anyMatch(row -> "tencent".equals(row.getSource()) && row.getHasFallback());
         assertThat(rows).anyMatch(row -> "csindex".equals(row.getSource()) && !row.getHasFallback());
+    }
+
+    /**
+     * 连续失败达阈值判为失效，成功一次立刻回到正常，这是「现在是否正常」的判定依据
+     */
+    @Test
+    @DisplayName("按连续失败次数判定当前状态")
+    void stateReflectsConsecutiveFailures() {
+        SourceEventMapper mapper = mock(SourceEventMapper.class);
+        SourceEventRecorder recorder = new SourceEventRecorder();
+        org.springframework.test.util.ReflectionTestUtils.setField(recorder, "sourceEventMapper", mapper);
+        org.springframework.test.util.ReflectionTestUtils.setField(recorder, "enabled", true);
+        LocalDateTime base = LocalDateTime.of(2026, 11, 27, 10, 0);
+        when(mapper.selectListByQuery(ArgumentMatchers.any())).thenReturn(List.of(
+                event("eastmoney", true, null, base),
+                event("eastmoney", false, SourceEventRecorder.FailureKind.NETWORK, base.plusMinutes(1)),
+                event("eastmoney", false, SourceEventRecorder.FailureKind.NETWORK, base.plusMinutes(2)),
+                event("eastmoney", false, SourceEventRecorder.FailureKind.STRUCTURE, base.plusMinutes(3))));
+
+        List<SourceStatVO> stats = recorder.stats(null);
+
+        SourceStatVO stat = stats.get(0);
+        assertThat(stat.getConsecutiveFailures()).isEqualTo(3);
+        assertThat(stat.getState()).isEqualTo(SourceEventRecorder.State.BROKEN);
+        assertThat(stat.getLastSuccessAt()).isEqualTo(base);
+        assertThat(stat.getLastFailureAt()).isEqualTo(base.plusMinutes(3));
+        assertThat(stat.getStateNote()).contains("连续 3 次失败");
+    }
+
+    /**
+     * 最后一次是成功时状态为 OK，连续失败计数清零
+     */
+    @Test
+    @DisplayName("最后一次成功时状态为正常")
+    void stateOkWhenLastSucceeded() {
+        SourceEventMapper mapper = mock(SourceEventMapper.class);
+        SourceEventRecorder recorder = new SourceEventRecorder();
+        org.springframework.test.util.ReflectionTestUtils.setField(recorder, "sourceEventMapper", mapper);
+        org.springframework.test.util.ReflectionTestUtils.setField(recorder, "enabled", true);
+        LocalDateTime base = LocalDateTime.of(2026, 11, 27, 10, 0);
+        when(mapper.selectListByQuery(ArgumentMatchers.any())).thenReturn(List.of(
+                event("sina", false, SourceEventRecorder.FailureKind.NETWORK, base),
+                event("sina", true, null, base.plusMinutes(5))));
+
+        SourceStatVO stat = recorder.stats(null).get(0);
+
+        assertThat(stat.getConsecutiveFailures()).isZero();
+        assertThat(stat.getState()).isEqualTo(SourceEventRecorder.State.OK);
+        assertThat(stat.getLastSuccessAt()).isEqualTo(base.plusMinutes(5));
+    }
+
+    /**
+     * 造一条留痕事件
+     *
+     * @param source     数据源
+     * @param success    是否成功
+     * @param failureKind 失败类型
+     * @param at         发生时间
+     * @return 事件行
+     */
+    private SourceEventRecord event(String source, boolean success, String failureKind, LocalDateTime at) {
+        SourceEventRecord record = new SourceEventRecord();
+        record.setSource(source);
+        record.setTarget("sh000300");
+        record.setSuccess(success);
+        record.setFailureKind(failureKind);
+        record.setMessage(success ? null : "测试失败");
+        record.setHappenedAt(at);
+        return record;
     }
 
     /**

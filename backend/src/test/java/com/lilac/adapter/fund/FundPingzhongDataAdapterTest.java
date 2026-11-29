@@ -4,6 +4,8 @@ import com.lilac.adapter.http.TextFetcher;
 import com.lilac.adapter.model.FundAssetAllocationPoint;
 import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.adapter.model.FundPingzhongData;
+import com.lilac.adapter.probe.SourceEventRecorder;
+import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -14,6 +16,10 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 /**
  * pingzhongdata 解析测试，用真实返回片段验证净值与仓位提取
@@ -41,7 +47,7 @@ class FundPingzhongDataAdapterTest {
     @Test
     @DisplayName("解析净值序列与季末仓位")
     void parseRealSample() {
-        FundPingzhongDataAdapter adapter = new FundPingzhongDataAdapter(new StubFetcher(SAMPLE), "https://example.com");
+        FundPingzhongDataAdapter adapter = newAdapter(SAMPLE);
 
         FundPingzhongData data = adapter.parse("090010", SAMPLE);
 
@@ -68,8 +74,7 @@ class FundPingzhongDataAdapterTest {
     @DisplayName("缺累计净值时解析仍成功")
     void missingAccumulatedKeepsParsing() {
         String withoutAc = SAMPLE.replaceAll("var Data_ACWorthTrend = \\[.*?\\];", "");
-        FundPingzhongDataAdapter adapter = new FundPingzhongDataAdapter(new StubFetcher(withoutAc),
-                "https://example.com");
+        FundPingzhongDataAdapter adapter = newAdapter(withoutAc);
 
         FundPingzhongData data = adapter.parse("090010", withoutAc);
 
@@ -83,7 +88,7 @@ class FundPingzhongDataAdapterTest {
     @Test
     @DisplayName("货币基金无仓位时返回空列表")
     void moneyFundHasNoAllocation() {
-        FundPingzhongDataAdapter adapter = new FundPingzhongDataAdapter(new StubFetcher(MONEY_FUND), "https://example.com");
+        FundPingzhongDataAdapter adapter = newAdapter(MONEY_FUND);
 
         FundPingzhongData data = adapter.parse("000198", MONEY_FUND);
 
@@ -98,9 +103,9 @@ class FundPingzhongDataAdapterTest {
     @Test
     @DisplayName("结构变化抛具名异常")
     void structureChangeThrows() {
-        FundPingzhongDataAdapter htmlAdapter = new FundPingzhongDataAdapter(
-                new StubFetcher("<!doctype html><html><title>页面未找到</title></html>"), "https://example.com");
-        FundPingzhongDataAdapter adapter = new FundPingzhongDataAdapter(new StubFetcher(""), "https://example.com");
+        FundPingzhongDataAdapter htmlAdapter = newAdapter(
+                "<!doctype html><html><title>页面未找到</title></html>");
+        FundPingzhongDataAdapter adapter = newAdapter("");
 
         assertThatThrownBy(() -> htmlAdapter.fetch("999999"))
                 .isInstanceOf(BusinessException.class)
@@ -117,9 +122,58 @@ class FundPingzhongDataAdapterTest {
     }
 
     /**
-     * 固定返回文本的取数桩
+     * 抓取成功记一条成功留痕，结构变化记 STRUCTURE，网络失败记 NETWORK
      */
-    private record StubFetcher(String text) implements TextFetcher {
+    @Test
+    @DisplayName("抓取结果按成功与失败类型留痕")
+    void recordsSourceEvents() {
+        SourceEventRecorder recorder = mock(SourceEventRecorder.class);
+        FundPingzhongDataAdapter okAdapter = new FundPingzhongDataAdapter(
+                new StubFetcher(SAMPLE), "https://example.com", recorder);
+        FundPingzhongDataAdapter htmlAdapter = new FundPingzhongDataAdapter(
+                new StubFetcher("<!doctype html><html></html>"), "https://example.com", recorder);
+        TextFetcher broken = new StubFetcher(null) {
+            @Override
+            public String getText(String url) {
+                throw new BusinessException(HttpsCodeEnum.OPERATION_ERROR, "外部数据源状态码异常 501");
+            }
+        };
+        FundPingzhongDataAdapter netAdapter =
+                new FundPingzhongDataAdapter(broken, "https://example.com", recorder);
+
+        okAdapter.fetch("090010");
+        assertThatThrownBy(() -> htmlAdapter.fetch("999999")).isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> netAdapter.fetch("090011")).isInstanceOf(BusinessException.class);
+
+        verify(recorder).success("eastmoney", "090010");
+        verify(recorder).failure(eq("eastmoney"), eq("999999"),
+                eq(SourceEventRecorder.FailureKind.STRUCTURE), any());
+        // 501 是网络/限流层失败，不能当成上游改版，否则健康页会误报结构变化
+        verify(recorder).failure(eq("eastmoney"), eq("090011"),
+                eq(SourceEventRecorder.FailureKind.NETWORK), any());
+    }
+
+    /**
+     * 构造用固定文本取数的适配器，留痕用桩
+     *
+     * @param text 固定返回文本
+     * @return 适配器
+     */
+    private FundPingzhongDataAdapter newAdapter(String text) {
+        return new FundPingzhongDataAdapter(new StubFetcher(text), "https://example.com",
+                mock(SourceEventRecorder.class));
+    }
+
+    /**
+     * 固定返回文本的取数桩，可被子类覆盖以模拟抛异常
+     */
+    private static class StubFetcher implements TextFetcher {
+
+        private final String text;
+
+        StubFetcher(String text) {
+            this.text = text;
+        }
 
         /**
          * 返回固定文本

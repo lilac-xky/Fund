@@ -4,6 +4,7 @@ import com.lilac.adapter.http.TextFetcher;
 import com.lilac.adapter.model.FundHoldingItem;
 import com.lilac.adapter.model.FundHoldingSnapshot;
 import com.lilac.adapter.model.HoldingKind;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.exception.BusinessException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -15,6 +16,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 /**
  * 持仓解析测试，用真实返回片段验证列定位、季报与中报的覆盖差异
@@ -159,7 +161,7 @@ class FundHoldingAdapterTest {
      */
     private FundHoldingAdapter newAdapter(String text) {
         return new FundHoldingAdapter(new StubFetcher(text), "https://example.com/{kind}/{code}/{year}/{month}",
-                "https://fundf10.eastmoney.com/");
+                "https://fundf10.eastmoney.com/", mock(SourceEventRecorder.class));
     }
 
     /**

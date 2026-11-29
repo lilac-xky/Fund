@@ -2,6 +2,7 @@ package com.lilac.adapter.fund;
 
 import com.lilac.adapter.http.TextFetcher;
 import com.lilac.adapter.model.FundReportDisclosure;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.exception.BusinessException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -12,6 +13,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 /**
  * 披露日解析测试，覆盖标题年份写法差异与报告期归属
@@ -87,7 +89,7 @@ class FundDisclosureAdapterTest {
      */
     private FundDisclosureAdapter newAdapter(String text) {
         return new FundDisclosureAdapter(new StubFetcher(text), "https://example.com/{code}",
-                "https://fundf10.eastmoney.com/");
+                "https://fundf10.eastmoney.com/", mock(SourceEventRecorder.class));
     }
 
     /**

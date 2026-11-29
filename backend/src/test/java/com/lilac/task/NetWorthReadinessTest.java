@@ -6,6 +6,7 @@ import com.lilac.domain.vo.VarietyVO;
 import com.lilac.engine.model.NetWorthReadiness;
 import com.lilac.service.EstimateSnapshotService;
 import com.lilac.service.FundNetWorthService;
+import com.lilac.service.FundSnapshotService;
 import com.lilac.service.VarietyService;
 import com.lilac.service.impl.NetWorthReadinessServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,6 +23,9 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -37,20 +41,24 @@ class NetWorthReadinessTest {
 
     private VarietyService varietyService;
 
+    private FundSnapshotService fundSnapshotService;
+
     private NetWorthReadinessServiceImpl readinessService;
 
     /**
-     * 三件依赖全部用桩，判定逻辑单独验证
+     * 四件依赖全部用桩，判定逻辑单独验证
      */
     @BeforeEach
     void setUp() {
         estimateSnapshotService = mock(EstimateSnapshotService.class);
         fundNetWorthService = mock(FundNetWorthService.class);
         varietyService = mock(VarietyService.class);
+        fundSnapshotService = mock(FundSnapshotService.class);
         readinessService = new NetWorthReadinessServiceImpl();
         ReflectionTestUtils.setField(readinessService, "estimateSnapshotService", estimateSnapshotService);
         ReflectionTestUtils.setField(readinessService, "fundNetWorthService", fundNetWorthService);
         ReflectionTestUtils.setField(readinessService, "varietyService", varietyService);
+        ReflectionTestUtils.setField(readinessService, "fundSnapshotService", fundSnapshotService);
         ReflectionTestUtils.setField(readinessService, "taskProperties", propertiesWithDeadline("23:00"));
     }
 
@@ -175,6 +183,98 @@ class NetWorthReadinessTest {
         assertThat(readiness.isReady()).isTrue();
         assertThat(readiness.isShouldWait()).isFalse();
         assertThat(readiness.getNote()).contains("没有可对照的预估");
+    }
+
+    /**
+     * refresh 为真时必须真的去上游拉一次，否则库里的日期永远停在白天，判定必然为「未公布」
+     */
+    @Test
+    @DisplayName("refresh 时主动向上游刷新净值")
+    void refreshPullsUpstream() {
+        givenSnapshots(snapshot("OF:000922", true, "000922"));
+        givenVarieties(variety("OF:000922", "000922", "中证红利ETF联接A"));
+        // 刷新前库内停在昨天，刷新后当日已入库
+        when(fundNetWorthService.latestDate("000922"))
+                .thenReturn(TRADE_DATE.minusDays(1))
+                .thenReturn(TRADE_DATE);
+        when(fundSnapshotService.refreshNetWorth("000922")).thenReturn(1);
+
+        NetWorthReadiness readiness = readinessService.check(
+                TRADE_DATE, LocalDateTime.of(2026, 11, 19, 20, 0), true);
+
+        verify(fundSnapshotService).refreshNetWorth("000922");
+        assertThat(readiness.isReady()).isTrue();
+        assertThat(readiness.getPending()).isEmpty();
+    }
+
+    /**
+     * 页面轮询不能打上游，refresh 为假时一次请求都不发
+     */
+    @Test
+    @DisplayName("不刷新时只读库不请求上游")
+    void noRefreshWhenNotAsked() {
+        givenSnapshots(snapshot("OF:000922", true, "000922"));
+        givenVarieties(variety("OF:000922", "000922", "中证红利ETF联接A"));
+        when(fundNetWorthService.latestDate("000922")).thenReturn(TRADE_DATE.minusDays(1));
+
+        NetWorthReadiness readiness = readinessService.check(
+                TRADE_DATE, LocalDateTime.of(2026, 11, 19, 20, 0), false);
+
+        verify(fundSnapshotService, never()).refreshNetWorth(any());
+        assertThat(readiness.isShouldWait()).isTrue();
+    }
+
+    /**
+     * 同一只基金短时间内重复刷新要被节流，避免 20:00–23:00 反复打上游被限流
+     */
+    @Test
+    @DisplayName("重复刷新被节流")
+    void refreshIsThrottled() {
+        givenSnapshots(snapshot("OF:000922", true, "000922"));
+        givenVarieties(variety("OF:000922", "000922", "中证红利ETF联接A"));
+        when(fundNetWorthService.latestDate("000922")).thenReturn(TRADE_DATE.minusDays(1));
+        when(fundSnapshotService.refreshNetWorth("000922")).thenReturn(0);
+
+        readinessService.check(TRADE_DATE, LocalDateTime.of(2026, 11, 19, 20, 0), true);
+        readinessService.check(TRADE_DATE, LocalDateTime.of(2026, 11, 19, 20, 10), true);
+
+        // 两次判定只应打一次上游
+        verify(fundSnapshotService, times(1)).refreshNetWorth("000922");
+    }
+
+    /**
+     * 已到截止时刻后不再打上游，按缺口发信即可
+     */
+    @Test
+    @DisplayName("已过截止不再刷新上游")
+    void noRefreshAfterDeadline() {
+        givenSnapshots(snapshot("OF:000922", true, "000922"));
+        givenVarieties(variety("OF:000922", "000922", "中证红利ETF联接A"));
+        when(fundNetWorthService.latestDate("000922")).thenReturn(TRADE_DATE.minusDays(1));
+
+        NetWorthReadiness readiness = readinessService.check(
+                TRADE_DATE, LocalDateTime.of(2026, 11, 19, 23, 30), true);
+
+        verify(fundSnapshotService, never()).refreshNetWorth(any());
+        assertThat(readiness.isReady()).isTrue();
+    }
+
+    /**
+     * 跨过零点后视为已过截止，否则前一天深夜没发成的那封会永远卡在「等待中」
+     */
+    @Test
+    @DisplayName("次日查看前一日视为已过截止")
+    void nextDayCountsAsPastDeadline() {
+        givenSnapshots(snapshot("OF:000922", true, "000922"));
+        givenVarieties(variety("OF:000922", "000922", "中证红利ETF联接A"));
+        when(fundNetWorthService.latestDate("000922")).thenReturn(TRADE_DATE.minusDays(1));
+
+        NetWorthReadiness readiness = readinessService.check(
+                TRADE_DATE, LocalDateTime.of(2026, 11, 20, 0, 30));
+
+        assertThat(readiness.isReady()).isTrue();
+        assertThat(readiness.isShouldWait()).isFalse();
+        assertThat(readiness.getNote()).contains("已过截止时刻");
     }
 
     /**

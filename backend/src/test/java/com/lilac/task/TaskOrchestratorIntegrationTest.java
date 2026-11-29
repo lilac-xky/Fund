@@ -26,6 +26,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -84,8 +85,12 @@ class TaskOrchestratorIntegrationTest {
                 .thenReturn(PointOutcome.ok("产出成功"));
         Mockito.when(clockGuard.inGuardWindow(ArgumentMatchers.any())).thenReturn(false);
         Mockito.when(clockGuard.sample(ArgumentMatchers.any())).thenReturn(java.util.Optional.empty());
-        // 默认按「净值已到齐」处理，除专门验证等待的用例外都不该被晚间闸门挡住
+        // 默认按「净值已到齐」处理，除专门验证等待的用例外都不该被晚间闸门挡住；
+        // 编排层现在只走带 refresh 的三参重载，两个重载都桩上更稳
         Mockito.when(netWorthReadinessService.check(ArgumentMatchers.any(), ArgumentMatchers.any()))
+                .thenReturn(ready());
+        Mockito.when(netWorthReadinessService.check(ArgumentMatchers.any(), ArgumentMatchers.any(),
+                        ArgumentMatchers.anyBoolean()))
                 .thenReturn(ready());
     }
 
@@ -130,7 +135,8 @@ class TaskOrchestratorIntegrationTest {
     @Test
     @DisplayName("晚间净值未到齐时不发信")
     void eveningWaitsForNetWorth() {
-        Mockito.when(netWorthReadinessService.check(ArgumentMatchers.any(), ArgumentMatchers.any()))
+        Mockito.when(netWorthReadinessService.check(ArgumentMatchers.any(), ArgumentMatchers.any(),
+                        ArgumentMatchers.anyBoolean()))
                 .thenReturn(waiting(2));
 
         orchestrator.fireAt(SendPoint.EVENING, LocalDateTime.of(2026, 10, 30, 20, 0));
@@ -151,14 +157,42 @@ class TaskOrchestratorIntegrationTest {
     @Test
     @DisplayName("净值到齐后晚间重试补发成功")
     void eveningRetrySendsWhenReady() {
-        orchestrator.retryEvening();
+        // 固定挑一个交易日，避免用例在周末跑时被「非交易日」直接跳过
+        orchestrator.retryEveningAt(LocalDateTime.of(FRIDAY, LocalTime.of(20, 30)));
 
         SendRecordQueryRequest query = new SendRecordQueryRequest();
-        query.setSendDate(LocalDate.now());
+        query.setSendDate(FRIDAY);
         List<SendRecordVO> rows = sendRecordService.listSendRecord(query)
                 .stream().filter(row -> row.getSendPoint() == SendPoint.EVENING).toList();
         assertThat(rows).hasSize(1);
         assertThat(rows.get(0).getStatus()).isEqualTo(SendStatus.RESENT);
+    }
+
+    /**
+     * 晚间重试必须带上 refresh=true 去上游拉净值，只读库的判定在真实环境里永远等不到
+     */
+    @Test
+    @DisplayName("晚间重试会主动刷新净值")
+    void eveningRetryRefreshesNetWorth() {
+        orchestrator.retryEveningAt(LocalDateTime.of(FRIDAY, LocalTime.of(20, 30)));
+
+        Mockito.verify(netWorthReadinessService)
+                .check(ArgumentMatchers.eq(FRIDAY), ArgumentMatchers.any(LocalDateTime.class),
+                        ArgumentMatchers.eq(true));
+    }
+
+    /**
+     * 定时到点触发（20:00 那一发）不刷新，交给自己之后的独立重试任务去拉，
+     * 避免同一时刻既刷上游又跑校准
+     */
+    @Test
+    @DisplayName("到点触发不额外刷新净值")
+    void scheduledFireDoesNotRefresh() {
+        orchestrator.fireAt(SendPoint.EVENING, LocalDateTime.of(2026, 10, 30, 20, 0));
+
+        Mockito.verify(netWorthReadinessService)
+                .check(ArgumentMatchers.any(LocalDate.class), ArgumentMatchers.any(LocalDateTime.class),
+                        ArgumentMatchers.eq(false));
     }
 
     /**
@@ -168,7 +202,8 @@ class TaskOrchestratorIntegrationTest {
     @DisplayName("等待净值时不标为过期")
     void waitingShowsWaitingLabel() {
         LocalDate today = LocalDate.now();
-        Mockito.when(netWorthReadinessService.check(ArgumentMatchers.any(), ArgumentMatchers.any()))
+        Mockito.when(netWorthReadinessService.check(ArgumentMatchers.any(), ArgumentMatchers.any(),
+                        ArgumentMatchers.anyBoolean()))
                 .thenReturn(waiting(2));
 
         TaskOverviewVO overview = orchestrator.overview(today);

@@ -2,6 +2,7 @@ package com.lilac.adapter.csindex;
 
 import com.lilac.adapter.http.BinaryResponse;
 import com.lilac.adapter.model.IndexDividendSnapshot;
+import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.exception.BusinessException;
 import org.apache.poi.hssf.usermodel.HSSFRow;
 import org.apache.poi.hssf.usermodel.HSSFSheet;
@@ -16,6 +17,7 @@ import java.time.LocalDate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 /**
  * 股息率解析测试，用 HSSF 现造老式 .xls 复刻官网真实列结构
@@ -159,7 +161,8 @@ class CsIndexIndicatorAdapterTest {
      * @return 适配器
      */
     private CsIndexIndicatorAdapter newAdapter(BinaryResponse response) {
-        return new CsIndexIndicatorAdapter((url, headers) -> response, URL_TEMPLATE);
+        return new CsIndexIndicatorAdapter((url, headers) -> response, URL_TEMPLATE,
+                mock(SourceEventRecorder.class));
     }
 
     /**
