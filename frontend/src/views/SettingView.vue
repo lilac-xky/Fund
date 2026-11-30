@@ -130,6 +130,32 @@
                       </template>
                     </span>
                   </div>
+
+                  <!-- 从有数据的那天画到现在：只给最新一期看不出「现在算高还是算低」 -->
+                  <div
+                    v-if="dividendDetail.dividendYield != null"
+                    class="app-spec__row app-spec__row--trend"
+                  >
+                    <span class="app-spec__k">股息率走势</span>
+                    <span class="app-spec__v">
+                      <template v-if="dividendSeries.length >= 2">
+                        <span class="app-spec__spark">
+                          <AppSparkline :points="dividendSeriesPoints" :tone="0" />
+                        </span>
+                        <span class="app-spec__sub">{{ dividendSeriesNote }}</span>
+                      </template>
+                      <span v-else-if="dividendSeriesLoading" class="app-spec__sub">
+                        读取走势…
+                      </span>
+                      <span v-else class="app-spec__sub">
+                        {{
+                          dividendSeries.length === 1
+                            ? `库里只有 1 期（${dividendSeries[0]?.date ?? '—'}），还画不出走势`
+                            : '走势取不到，数值与日期仍以上面为准'
+                        }}
+                      </span>
+                    </span>
+                  </div>
                   <div class="app-spec__row">
                     <span class="app-spec__k">当前持有</span>
                     <span class="app-spec__v app-spec__v--num">
@@ -797,6 +823,7 @@
  */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import AppButton from '@/ui/AppButton.vue'
+import AppSparkline from '@/ui/AppSparkline.vue'
 import AppField from '@/ui/AppField.vue'
 import AppGroup from '@/ui/AppGroup.vue'
 import AppInput from '@/ui/AppInput.vue'
@@ -808,6 +835,7 @@ import AppSideRail from '@/layout/AppSideRail.vue'
 import AppTopBar from '@/layout/AppTopBar.vue'
 import MessageHost from '@/ui/MessageHost.vue'
 import { ElMessage } from '@/ui/message'
+import { sparklinePoints } from '@/services/indicators'
 import {
   mailSetting as mailSettingApi,
   overview as overviewApi,
@@ -828,6 +856,7 @@ import {
   removePlan as removeGridPlanApi,
 } from '@/api/gridController'
 import {
+  list as listDividendSeriesApi,
   refresh as refreshDividendApi,
   manual as saveDividendManualApi,
 } from '@/api/indexDividendController'
@@ -870,6 +899,12 @@ interface ManualDraft {
   dataDate: string
   dividendYield: string
   indexName: string
+}
+
+/** 股息率走势上的一点，日期按原样留存供标注首末期 */
+interface DividendSeriesPoint {
+  date: string
+  yieldValue: number
 }
 
 /** 分组图标，用内联 SVG 以免引入图标库 */
@@ -962,6 +997,15 @@ const manualSaving = ref(false)
 /** 手工录入的阻断说明，如未登记跟踪指数 */
 const manualBlocked = ref('')
 
+/** 选中基金跟踪指数的股息率序列，按日期升序，从库里最早一期开始 */
+const dividendSeries = ref<DividendSeriesPoint[]>([])
+
+/** 股息率序列读取中 */
+const dividendSeriesLoading = ref(false)
+
+/** 当前在途的序列请求令牌，切标的后丢弃旧结果 */
+let dividendSeriesToken = 0
+
 /** 网格监控对象 */
 const gridWatch = ref<GridWatch[]>([])
 
@@ -1047,6 +1091,38 @@ const fixHint = computed(() => {
     return '这只基金没有登记跟踪指数，先到持仓页把指数补上，否则取不到任何股息率'
   }
   return `股息率来自跟踪指数 ${detail.indexCode}。先试自动抓取，抓不到（国证系列常见）时用手工录入，数据日期必须如实填写`
+})
+
+/** 走势折线坐标，高度与该组件默认 28 对齐；全段一致时画中线，免得贴底像没画出来 */
+const dividendSeriesPoints = computed(() => {
+  const values = dividendSeries.value.map((point) => point.yieldValue)
+  if (values.length < 2) {
+    return ''
+  }
+  if (Math.min(...values) === Math.max(...values)) {
+    return `0.00,14.00 100.00,14.00`
+  }
+  return sparklinePoints(values, 100, 28)
+})
+
+/** 走势首末期与区间，画了线必须同时给出它覆盖的日期范围 */
+const dividendSeriesNote = computed(() => {
+  const series = dividendSeries.value
+  const first = series[0]
+  const last = series[series.length - 1]
+  if (!first || !last) {
+    return ''
+  }
+  const values = series.map((point) => point.yieldValue)
+  const low = Math.min(...values)
+  const high = Math.max(...values)
+  if (low === high) {
+    return `${series.length} 期 · ${first.date} 起 · 全段一致 ${fmt(low)}%`
+  }
+  const change = last.yieldValue - first.yieldValue
+  return `${series.length} 期 · ${first.date} 起 · 区间 ${fmt(low)}% ~ ${fmt(high)}%，较首期 ${
+    change > 0 ? '+' : ''
+  }${fmt(change)} 个百分点`
 })
 
 /** 键拼装 */
@@ -1568,6 +1644,48 @@ function fillDividendDetail(row: DividendWatch): void {
     yield: toText(rung.yield),
     amount: toText(rung.amount),
   }))
+  void loadDividendSeries(row.indexCode ?? '')
+}
+
+/**
+ * 读取跟踪指数的全部股息率期数，按日期升序，供走势从最早一期画起
+ *
+ * @param indexCode 跟踪指数代码，为空时清空走势
+ * @returns 无
+ */
+async function loadDividendSeries(indexCode: string): Promise<void> {
+  const token = ++dividendSeriesToken
+  dividendSeries.value = []
+  if (!indexCode) {
+    dividendSeriesLoading.value = false
+    return
+  }
+  dividendSeriesLoading.value = true
+  try {
+    const result = await listDividendSeriesApi({ indexCode })
+    if (token !== dividendSeriesToken) {
+      return
+    }
+    // 后端按期数策略给序列，这里只负责剔掉缺值并转成升序
+    const series: DividendSeriesPoint[] = []
+    for (const row of result.data?.[0]?.history ?? []) {
+      if (!row.dataDate || row.dividendYield == null) {
+        continue
+      }
+      series.push({ date: row.dataDate, yieldValue: Number(row.dividendYield) })
+    }
+    series.sort((left, right) => left.date.localeCompare(right.date))
+    dividendSeries.value = series
+  } catch {
+    // 走势失败不影响股息率数值本身，静默后由页面提示「走势取不到」
+    if (token === dividendSeriesToken) {
+      dividendSeries.value = []
+    }
+  } finally {
+    if (token === dividendSeriesToken) {
+      dividendSeriesLoading.value = false
+    }
+  }
 }
 
 /**
@@ -2163,6 +2281,23 @@ onMounted(() => {
 
 .app-spec__pill {
   margin-left: 6px;
+}
+
+/* 走势行单独占一行，图要有宽度才看得出形状 */
+.app-spec__row--trend {
+  align-items: flex-start;
+  padding-top: 2px;
+}
+
+.app-spec__row--trend .app-spec__v {
+  flex: 1;
+}
+
+.app-spec__spark {
+  display: block;
+  width: 100%;
+  max-width: 320px;
+  margin-top: 4px;
 }
 
 .app-spec__missing {
