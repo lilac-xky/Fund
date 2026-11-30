@@ -474,6 +474,8 @@ public class MailContentBuilder {
         for (String code : codes) {
             DividendQueryRequest query = new DividendQueryRequest();
             query.setIndexCode(code);
+            // 只要最新一期日期，序列由页面按需取
+            query.setLimit(1);
             try {
                 for (IndexDividendOverviewVO row : safe(indexDividendService.listOverview(query))) {
                     if (row.getDataDate() != null && (oldest == null || row.getDataDate().isBefore(oldest))) {

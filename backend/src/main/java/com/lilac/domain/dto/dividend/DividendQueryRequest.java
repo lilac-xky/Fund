@@ -21,7 +21,7 @@ public class DividendQueryRequest implements Serializable {
     private String varietyKey;
 
     /**
-     * 返回的最近期数，为空时取默认值
+     * 返回的最近期数，为空或非正数时返回全部期数
      */
     private Integer limit;
 

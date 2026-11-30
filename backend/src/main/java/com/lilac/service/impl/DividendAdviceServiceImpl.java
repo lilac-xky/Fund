@@ -312,6 +312,8 @@ public class DividendAdviceServiceImpl implements DividendAdviceService {
         }
         DividendQueryRequest query = new DividendQueryRequest();
         query.setIndexCode(variety.getTrackIndexCode());
+        // 逐只建议只看最新一期，走势序列另有页面按需取
+        query.setLimit(1);
         List<IndexDividendOverviewVO> rows = indexDividendService.listOverview(query);
         if (rows.isEmpty()) {
             return null;
@@ -354,6 +356,8 @@ public class DividendAdviceServiceImpl implements DividendAdviceService {
         }
         DividendQueryRequest query = new DividendQueryRequest();
         query.setIndexCode(indexCode);
+        // 只要最新一期，序列是给页面走势用的，建议侧不跟着取全量
+        query.setLimit(1);
         List<IndexDividendOverviewVO> rows = indexDividendService.listOverview(query);
         return rows.isEmpty() ? null : rows.get(0).getIndexName();
     }

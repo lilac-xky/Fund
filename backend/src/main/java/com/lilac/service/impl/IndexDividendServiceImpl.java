@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * 指数股息率业务实现，自动抓取与手工覆盖共用一张表，手动值优先
@@ -44,7 +45,6 @@ import java.util.regex.Pattern;
 public class IndexDividendServiceImpl implements IndexDividendService {
 
     private static final Pattern INDEX_CODE_PATTERN = Pattern.compile("^[A-Za-z0-9]{6}$");
-    private static final int DEFAULT_HISTORY_LIMIT = 20;
     private static final BigDecimal MIN_YIELD = BigDecimal.ZERO;
     private static final BigDecimal MAX_YIELD = new BigDecimal("100");
 
@@ -118,7 +118,7 @@ public class IndexDividendServiceImpl implements IndexDividendService {
         row.setSource(DividendSource.MANUAL);
         saveOrUpdate(row);
         log.info("手工覆盖股息率 code={} 日期={} 值={}", indexCode, row.getDataDate(), yield);
-        return overviewOf(indexCode);
+        return overviewOf(indexCode, null);
     }
 
     /**
@@ -131,8 +131,9 @@ public class IndexDividendServiceImpl implements IndexDividendService {
     public List<IndexDividendOverviewVO> listOverview(DividendQueryRequest request) {
         DividendQueryRequest query = request == null ? new DividendQueryRequest() : request;
         String indexCode = resolveIndexCode(query);
+        Integer limit = query.getLimit();
         List<String> codes = indexCode != null ? List.of(indexCode) : allKnownIndexCodes();
-        return codes.stream().map(this::overviewOf).filter(Objects::nonNull).toList();
+        return codes.stream().map(code -> overviewOf(code, limit)).filter(Objects::nonNull).toList();
     }
 
     /**
@@ -231,9 +232,10 @@ public class IndexDividendServiceImpl implements IndexDividendService {
      * 组装单只指数的总览，含数据日期、新鲜度与关联基金
      *
      * @param indexCode 指数代码
+     * @param limit     序列期数，为空或非正数时返回全部期数
      * @return 总览，无任何数据时返回 null
      */
-    private IndexDividendOverviewVO overviewOf(String indexCode) {
+    private IndexDividendOverviewVO overviewOf(String indexCode, Integer limit) {
         List<IndexDividend> rows = indexDividendMapper.selectListByQuery(QueryWrapper.create()
                 .eq(IndexDividend::getIndexCode, indexCode)
                 .orderBy(IndexDividend::getDataDate, false));
@@ -250,7 +252,9 @@ public class IndexDividendServiceImpl implements IndexDividendService {
         overview.setAutoAvailable(latest.getSource() == DividendSource.AUTO);
         overview.setFundCodes(fundCodesOf(indexCode));
         fillFreshness(overview, latest);
-        overview.setHistory(rows.stream().limit(DEFAULT_HISTORY_LIMIT).map(this::toVO).toList());
+        // 不限期数时把库内全部期数都给出，走势才能从有数据的那天画起
+        Stream<IndexDividend> series = limit == null || limit <= 0 ? rows.stream() : rows.stream().limit(limit);
+        overview.setHistory(series.map(this::toVO).toList());
         return overview;
     }
 

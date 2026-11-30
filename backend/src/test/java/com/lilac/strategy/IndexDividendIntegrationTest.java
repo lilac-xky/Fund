@@ -130,6 +130,44 @@ class IndexDividendIntegrationTest {
     }
 
     /**
+     * 未指定期数时返回库内全部期数，走势才能从有数据的那天画起
+     */
+    @Test
+    @DisplayName("未指定期数返回全部序列")
+    void historySpansEveryStoredPoint() {
+        int points = 25;
+        for (int offset = points - 1; offset >= 0; offset--) {
+            indexDividendService.saveManual(manualRequestOf(DIVIDEND_INDEX, TODAY.minusDays(offset), "4.50"));
+        }
+
+        IndexDividendOverviewVO overview = indexDividendService.listOverview(byIndex(DIVIDEND_INDEX)).get(0);
+
+        assertThat(overview.getHistory()).hasSize(points);
+        // 序列按日期降序，首条是最新一期，末条是最早一期
+        assertThat(overview.getHistory().get(0).getDataDate()).isEqualTo(TODAY);
+        assertThat(overview.getHistory().get(points - 1).getDataDate()).isEqualTo(TODAY.minusDays(points - 1L));
+    }
+
+    /**
+     * 显式指定期数时只返回最近的若干期
+     */
+    @Test
+    @DisplayName("指定期数只返回最近若干期")
+    void historyHonoursExplicitLimit() {
+        for (int offset = 5; offset >= 0; offset--) {
+            indexDividendService.saveManual(manualRequestOf(DIVIDEND_INDEX, TODAY.minusDays(offset), "4.50"));
+        }
+        DividendQueryRequest request = byIndex(DIVIDEND_INDEX);
+        request.setLimit(3);
+
+        IndexDividendOverviewVO overview = indexDividendService.listOverview(request).get(0);
+
+        assertThat(overview.getHistory()).hasSize(3);
+        assertThat(overview.getHistory().get(0).getDataDate()).isEqualTo(TODAY);
+        assertThat(overview.getHistory().get(2).getDataDate()).isEqualTo(TODAY.minusDays(2));
+    }
+
+    /**
      * 不同日期各自保留一行，手工录入不会抹掉历史序列
      */
     @Test

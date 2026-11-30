@@ -64,7 +64,7 @@ public class IndexDividendOverviewVO implements Serializable {
     private List<String> fundCodes;
 
     /**
-     * 近期序列，按日期降序
+     * 近期序列，按日期降序；未指定期数时返回库内全部期数
      */
     private List<IndexDividendVO> history;
 
