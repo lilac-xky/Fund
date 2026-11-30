@@ -166,6 +166,32 @@ class ErrorHistoryCalculatorTest {
     }
 
     /**
+     * 单日超阈值属于覆盖率门槛内的正常波动，不能据此隐藏区间
+     */
+    @Test
+    @DisplayName("单日超阈值仍展示区间")
+    void intervalShownWhenOnlyOneDayOver() {
+        List<EstimateErrorVO> history = new ArrayList<>();
+        // 只有最后一条跑远，连续计数为 1
+        for (int i = 0; i < 20; i++) {
+            double actual = i % 2 == 0 ? 6.00 : -6.00;
+            double resid = i == 19 ? 9.00 : 0.20;
+            EstimateErrorVO vo = new EstimateErrorVO();
+            vo.setTradeDate(LocalDate.of(2026, 9, 1));
+            vo.setActualChange(BigDecimal.valueOf(actual));
+            vo.setCenterChange(BigDecimal.valueOf(actual + resid));
+            vo.setInInterval(Boolean.TRUE);
+            history.add(vo);
+        }
+
+        EstimateHistoryStats stats = calculator.summarize(history, 60, new BigDecimal("1.64"));
+
+        assertThat(stats.getConsecutiveOver()).isEqualTo(1);
+        // 单日超阈值是预期内的，覆盖率仍达标就该给区间
+        assertThat(stats.intervalShowable(new BigDecimal("0.80"))).isTrue();
+    }
+
+    /**
      * 连续超阈值时期区间不可展示，它是区间能不能对外给的闸门
      */
     @Test

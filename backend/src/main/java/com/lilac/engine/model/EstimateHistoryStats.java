@@ -93,6 +93,11 @@ public class EstimateHistoryStats {
     }
 
     /**
+     * 连续超阈值的下限，一天超出属于正常波动，连续两天才说明模型跟不上
+     */
+    private static final int CONSECUTIVE_OVER_LIMIT = 2;
+
+    /**
      * 区间是否值得展示：有半宽、没连续超阈值、且区间覆盖率没掉到底
      *
      * @param coverageMin 区间覆盖率下限
@@ -102,7 +107,8 @@ public class EstimateHistoryStats {
         if (intervalHalfWidth == null || intervalHalfWidth.signum() <= 0) {
             return false;
         }
-        if (consecutiveOver > 0) {
+        // 覆盖率门槛意味着约十分之一的日子本就该落在区间外，单日超阈值是预期内的，不能据此隐藏
+        if (consecutiveOver >= CONSECUTIVE_OVER_LIMIT) {
             return false;
         }
         return intervalCoverage == null || intervalCoverage.compareTo(coverageMin) >= 0;

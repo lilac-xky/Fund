@@ -526,7 +526,9 @@ class EstimateEngineTest {
         assertThat(outcome.getIntervalLow()).isNull();
         assertThat(outcome.getIntervalHigh()).isNull();
         assertThat(outcome.getDirection()).isNotNull();
-        assertThat(outcome.getRemarks()).anyMatch(note -> note.contains("超阈值"));
+        // 中心值仍要留存，否则区间永远回不来
+        assertThat(outcome.getCenterChange()).isNotNull();
+        assertThat(outcome.getRemarks()).anyMatch(note -> note.contains("超出区间"));
     }
 
     /**

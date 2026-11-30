@@ -50,7 +50,7 @@ public class EstimateEngine {
     private static final String BOND_NOTE = "债券型用债券 ETF 代理，误差阈值单独分档";
     private static final String GOLD_DIRECT = "黄金 β 样本不足，已退化为代理直取";
     private static final String INTERVAL_CROSS_ZERO = "预估区间跨零，方向本身不确定，仅供参考";
-    private static final String INTERVAL_UNRELIABLE = "近期连续超阈值，区间暂不可信，只给方向";
+    private static final String INTERVAL_UNRELIABLE = "最近连续两天超出区间，暂只给方向，恢复正常后自动带回区间";
     private static final String INTERVAL_PENDING = "区间残差样本还不够，暂只给方向，攒够后自动恢复区间";
     private static final String LOW_COVERAGE_NOTE = "持仓覆盖率偏低，预估误差可能放大";
     private static final String LINK_FUND_KEYWORD = "联接";

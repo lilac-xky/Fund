@@ -39,7 +39,10 @@ import static org.mockito.Mockito.when;
  */
 class OperationLogTest {
 
-    private static final LocalDate DAY = LocalDate.of(2026, 10, 30);
+    /**
+     * 样本日期取「昨天」，跟随当前时间；写死某天会在超过默认 30 天窗口后失效
+     */
+    private static final LocalDate DAY = LocalDate.now().minusDays(1);
 
     @TempDir
     Path tempDir;
