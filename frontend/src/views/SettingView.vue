@@ -137,12 +137,16 @@
                     class="app-spec__row app-spec__row--trend"
                   >
                     <span class="app-spec__k">股息率走势</span>
-                    <span class="app-spec__v">
+                    <span class="app-spec__v app-spec__v--trend">
                       <template v-if="dividendSeries.length >= 2">
-                        <span class="app-spec__spark">
-                          <AppSparkline :points="dividendSeriesPoints" :tone="0" />
+                        <!-- 容器必须常驻 DOM：实例初始化时节点不存在会画到游离节点上 -->
+                        <span class="app-spec__trend">
+                          <span ref="trendHost" class="app-spec__trend-in" />
                         </span>
-                        <span class="app-spec__sub">{{ dividendSeriesNote }}</span>
+                        <span class="app-spec__sub">
+                          {{ dividendSeriesNote }}
+                          · 鼠标移到线上看某一天的股息率
+                        </span>
                       </template>
                       <span v-else-if="dividendSeriesLoading" class="app-spec__sub">
                         读取走势…
@@ -821,9 +825,27 @@
 /**
  * 参数设置页：红利与网格先选标的再配它自己的参数，债券/指标/警示是全局参数
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+// 按需注册走势图用到的组件，避免把整个 ECharts 打进产物；全部来自本地依赖，无 CDN 请求
+echarts.use([
+  LineChart,
+  DataZoomComponent,
+  GridComponent,
+  MarkLineComponent,
+  TooltipComponent,
+  CanvasRenderer,
+])
+
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 import AppButton from '@/ui/AppButton.vue'
-import AppSparkline from '@/ui/AppSparkline.vue'
 import AppField from '@/ui/AppField.vue'
 import AppGroup from '@/ui/AppGroup.vue'
 import AppInput from '@/ui/AppInput.vue'
@@ -835,7 +857,17 @@ import AppSideRail from '@/layout/AppSideRail.vue'
 import AppTopBar from '@/layout/AppTopBar.vue'
 import MessageHost from '@/ui/MessageHost.vue'
 import { ElMessage } from '@/ui/message'
-import { sparklinePoints } from '@/services/indicators'
+import * as echarts from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import {
+  DataZoomComponent,
+  GridComponent,
+  MarkLineComponent,
+  TooltipComponent,
+} from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import { buildDividendOption, readDividendChartTheme } from '@/services/dividendChart'
+import { useTheme } from '@/composables/useTheme'
 import {
   mailSetting as mailSettingApi,
   overview as overviewApi,
@@ -1006,6 +1038,15 @@ const dividendSeriesLoading = ref(false)
 /** 当前在途的序列请求令牌，切标的后丢弃旧结果 */
 let dividendSeriesToken = 0
 
+/** 走势图容器，容器节点存在才初始化实例 */
+const trendHost = ref<HTMLElement | null>(null)
+
+/** 走势图实例，跟着容器生命周期创建与销毁 */
+const trendChart = shallowRef<echarts.ECharts | null>(null)
+
+/** 深浅色偏好，用于在主题切换后重绘图表 */
+const { theme } = useTheme()
+
 /** 网格监控对象 */
 const gridWatch = ref<GridWatch[]>([])
 
@@ -1091,18 +1132,6 @@ const fixHint = computed(() => {
     return '这只基金没有登记跟踪指数，先到持仓页把指数补上，否则取不到任何股息率'
   }
   return `股息率来自跟踪指数 ${detail.indexCode}。先试自动抓取，抓不到（国证系列常见）时用手工录入，数据日期必须如实填写`
-})
-
-/** 走势折线坐标，高度与该组件默认 28 对齐；全段一致时画中线，免得贴底像没画出来 */
-const dividendSeriesPoints = computed(() => {
-  const values = dividendSeries.value.map((point) => point.yieldValue)
-  if (values.length < 2) {
-    return ''
-  }
-  if (Math.min(...values) === Math.max(...values)) {
-    return `0.00,14.00 100.00,14.00`
-  }
-  return sparklinePoints(values, 100, 28)
 })
 
 /** 走势首末期与区间，画了线必须同时给出它覆盖的日期范围 */
@@ -1658,6 +1687,8 @@ async function loadDividendSeries(indexCode: string): Promise<void> {
   dividendSeries.value = []
   if (!indexCode) {
     dividendSeriesLoading.value = false
+    // 未登记指数时把上一只的实例销毁，行隐藏后不能留着已经画好的一条线
+    renderDividendTrend()
     return
   }
   dividendSeriesLoading.value = true
@@ -1684,8 +1715,53 @@ async function loadDividendSeries(indexCode: string): Promise<void> {
   } finally {
     if (token === dividendSeriesToken) {
       dividendSeriesLoading.value = false
+      await nextTick()
+      renderDividendTrend()
     }
   }
+}
+
+/**
+ * 用当前序列重绘走势图，容器不存在或数据不足两期时不画
+ *
+ * @returns 无
+ */
+function renderDividendTrend(): void {
+  const host = trendHost.value
+  if (!host || dividendSeries.value.length < 2) {
+    // 序列被清空时把实例一并销毁，避免线停在上一只基金的数据上
+    if (trendChart.value) {
+      trendChart.value.dispose()
+      trendChart.value = null
+    }
+    return
+  }
+  // 实例与容器必须是同一个节点：容器被条件渲染销毁重建后旧实例仍在，setOption 会画进游离节点
+  if (trendChart.value && trendChart.value.getDom() !== host) {
+    trendChart.value.dispose()
+    trendChart.value = null
+  }
+  if (!trendChart.value) {
+    trendChart.value = echarts.init(host)
+  }
+  if (host.clientHeight === 0) {
+    void nextTick(() => renderDividendTrend())
+    return
+  }
+  // 颜色跟着主题走，深浅色切换后必须重新读一遍 token 再画
+  trendChart.value.setOption(
+    buildDividendOption(dividendSeries.value, readDividendChartTheme()),
+    true,
+  )
+}
+
+/**
+ * 窗口尺寸变化只重排画布，不重画数据，否则会把使用者已拖动的缩放重置
+ *
+ * @returns 无
+ */
+function onTrendResize(): void {
+  trendChart.value?.resize()
 }
 
 /**
@@ -2058,6 +2134,24 @@ onMounted(() => {
   void load()
   void loadWatch()
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('resize', onTrendResize)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('resize', onTrendResize)
+  trendChart.value?.dispose()
+  trendChart.value = null
+})
+
+// 切换深浅色后重绘：图表色是画进去的，不会跟着 CSS 变量变
+watch(theme, () => nextTick(() => renderDividendTrend()))
+
+// 分组切走时容器被销毁，切回来要重新画一次，否则那一行是空的
+watch(activeGroup, (group) => {
+  if (group === 'DIVIDEND') {
+    void nextTick(() => renderDividendTrend())
+  }
 })
 </script>
 
@@ -2289,15 +2383,22 @@ onMounted(() => {
   padding-top: 2px;
 }
 
-.app-spec__row--trend .app-spec__v {
+.app-spec__row--trend .app-spec__v--trend {
   flex: 1;
+  min-width: 0;
 }
 
-.app-spec__spark {
+/* 图表画布用固定高度，ECharts 读不到高度就什么都不画 */
+.app-spec__trend {
   display: block;
   width: 100%;
-  max-width: 320px;
   margin-top: 4px;
+}
+
+.app-spec__trend-in {
+  display: block;
+  width: 100%;
+  height: 156px;
 }
 
 .app-spec__missing {
