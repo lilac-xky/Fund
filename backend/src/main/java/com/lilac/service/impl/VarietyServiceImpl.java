@@ -208,15 +208,18 @@ public class VarietyServiceImpl implements VarietyService {
     }
 
     /**
-     * 重置某品种的全部本地数据：清空持仓批次、变动历史、预估留存、误差历史与黄金 β，
-     * 品种注册行保留，用于录入错得太多时整只推倒重录
+     * 重置某品种的本地数据：默认只清持仓批次与变动历史，品种注册行保留
      *
-     * @param varietyKey 品种业务主键
+     * <p>预估留存记录的是当时系统给出的预估，删了无法从上游重建；误差历史则是几十天的复盘成果。
+     * 两者与「我录错了持仓」无关，默认不动，确需清除时由调用方显式要求。</p>
+     *
+     * @param varietyKey    品种业务主键
+     * @param clearEstimate 是否连预估留存、误差历史与黄金 β 一起清除
      * @return 各表清理行数的说明
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public String resetVariety(String varietyKey) {
+    public String resetVariety(String varietyKey, boolean clearEstimate) {
         ThrowUtils.throwIf(varietyKey == null || varietyKey.isBlank(),
                 HttpsCodeEnum.PARAMS_ERROR, "品种业务主键不能为空");
         String key = varietyKey.trim();
@@ -228,13 +231,19 @@ public class VarietyServiceImpl implements VarietyService {
                 .eq(Holding::getVarietyKey, key));
         int changes = holdingChangeMapper.deleteByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, key));
+        if (!clearEstimate) {
+            log.info("品种重置完成 key={} 持仓 {} 变动 {}，复盘数据按默认保留", key, holdings, changes);
+            return "已重置 " + variety.getVarietyName() + "：持仓批次 " + holdings + " 条、变动历史 "
+                    + changes + " 条；预估留存、误差历史与黄金 β 已保留（复盘数据不受影响），"
+                    + "品种注册信息保留，可重新录入。";
+        }
         int snapshots = estimateSnapshotMapper.deleteByQuery(QueryWrapper.create()
                 .eq(EstimateSnapshot::getVarietyKey, key));
         int errors = estimateErrorMapper.deleteByQuery(QueryWrapper.create()
                 .eq(EstimateError::getVarietyKey, key));
         int beta = estimateGoldBetaMapper.deleteByQuery(QueryWrapper.create()
                 .eq(EstimateGoldBeta::getVarietyKey, key));
-        log.info("品种重置完成 key={} 持仓 {} 变动 {} 留存 {} 误差 {} β {}",
+        log.info("品种重置完成（含复盘数据） key={} 持仓 {} 变动 {} 留存 {} 误差 {} β {}",
                 key, holdings, changes, snapshots, errors, beta);
         return "已重置 " + variety.getVarietyName() + "：持仓批次 " + holdings + " 条、变动历史 "
                 + changes + " 条、预估留存 " + snapshots + " 条、误差历史 " + errors + " 条、"

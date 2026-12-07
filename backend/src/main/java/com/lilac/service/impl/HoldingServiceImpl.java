@@ -644,7 +644,6 @@ public class HoldingServiceImpl implements HoldingService {
             return null;
         }
         LocalDate tradeDate = request.getTradeDate() == null ? LocalDate.now() : request.getTradeDate();
-        BigDecimal available = totalShares(varietyKey);
         List<FundNetWorthPoint> window = fundNetWorthService.listRange(variety.getVarietyCode(),
                 tradeDate.minusDays(NET_WORTH_SEARCH_BACK_DAYS), tradeDate.plusDays(NET_WORTH_SEARCH_AHEAD_DAYS));
         if (window.isEmpty()) {
@@ -655,7 +654,8 @@ public class HoldingServiceImpl implements HoldingService {
             request.setUnitPrice(point.getUnitNetWorth());
             return request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
         }
-        NavMatch match = matchNav(request.getAmount(), window, tradeDate, available);
+        // 这里不能用当前持有量过滤候选：份额正是要反解的未知数，反过来限制会让候选全落空
+        NavMatch match = matchNav(request.getAmount(), window, tradeDate);
         if (match == null) {
             // 反解不唯一时退回「成交日当日或之前最近净值」，与买入的折算口径一致
             FundNetWorthPoint point = netWorthOnOrBefore(variety, tradeDate);
@@ -672,16 +672,14 @@ public class HoldingServiceImpl implements HoldingService {
     }
 
     /**
-     * 在净值窗口里找能回乘出账单金额的净值日，优先份额不超过持有的那个，其次离成交日最近的
+     * 在净值窗口里找能回乘出账单金额的净值日，同分时取离成交日最近的
      *
      * @param amount    账单金额
      * @param window    窗口内净值，按日期升序
      * @param tradeDate 账单成交日
-     * @param available 当前持有合计，为 0 时不作限制
      * @return 匹配结果，都对不上返回 null
      */
-    private NavMatch matchNav(BigDecimal amount, List<FundNetWorthPoint> window,
-                              LocalDate tradeDate, BigDecimal available) {
+    private NavMatch matchNav(BigDecimal amount, List<FundNetWorthPoint> window, LocalDate tradeDate) {
         NavMatch best = null;
         for (FundNetWorthPoint point : window) {
             BigDecimal nav = point.getUnitNetWorth();
@@ -695,9 +693,6 @@ public class HoldingServiceImpl implements HoldingService {
             // 回乘必须回到账单金额到分，否则这个净值日只是「挨得近」而不是「成交的」
             if (shares.multiply(nav).setScale(MONEY_SCALE, RoundingMode.HALF_UP)
                     .subtract(amount).abs().compareTo(new BigDecimal("0.01")) > 0) {
-                continue;
-            }
-            if (available.signum() > 0 && shares.compareTo(available) > 0) {
                 continue;
             }
             NavMatch candidate = new NavMatch(point.getNetWorthDate(), nav, shares);

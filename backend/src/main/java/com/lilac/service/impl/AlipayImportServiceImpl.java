@@ -120,9 +120,47 @@ public class AlipayImportServiceImpl implements AlipayImportService {
         }
         markOrphans(result);
         markLedgerWarnings(result);
+        markManualRecords(result);
         log.info("账单 {} 解析出 {} 条记录，去重抵消后剩 {} 条待确认", fileName, rows.size(),
                 result.size());
         return result;
+    }
+
+    /**
+     * 标出库里已有手工录入的基金：手工笔没有交易号，导入会重复计入，必须先决定是否替换
+     *
+     * @param rows 待确认行
+     */
+    private void markManualRecords(List<AlipayImportRow> rows) {
+        Map<String, BigDecimal> manual = new LinkedHashMap<>();
+        for (HoldingChange change : holdingChangeMapper.selectListByQuery(QueryWrapper.create())) {
+            if (change.getVarietyKey() == null || change.getTradeNo() != null
+                    && !change.getTradeNo().isBlank()) {
+                continue;
+            }
+            if (change.getShares() == null || change.getUnitPrice() == null) {
+                continue;
+            }
+            manual.merge(change.getVarietyKey(),
+                    change.getShares().multiply(change.getUnitPrice()), BigDecimal::add);
+        }
+        if (manual.isEmpty()) {
+            return;
+        }
+        for (AlipayImportRow row : rows) {
+            BigDecimal amount = row.getVarietyKey() == null ? null : manual.get(row.getVarietyKey());
+            if (amount == null) {
+                continue;
+            }
+            row.setHasManualRecord(Boolean.TRUE);
+            row.setManualAmount(amount.setScale(2, RoundingMode.HALF_UP));
+            // 已有风险提示时接在后面，两条都要看到
+            String hint = "该基金库里已有手工录入的 " + plain(row.getManualAmount())
+                    + " 元（无交易号），直接导入会把同一笔钱记两遍；"
+                    + "导入时请勾选「以账单为准」或先删掉手工记录";
+            row.setLedgerWarning(row.getLedgerWarning() == null ? hint
+                    : row.getLedgerWarning() + "；" + hint);
+        }
     }
 
     /**

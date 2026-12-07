@@ -4,10 +4,14 @@ import com.lilac.domain.dto.holding.HoldingBuyRequest;
 import com.lilac.domain.dto.holding.HoldingImportRequest;
 import com.lilac.domain.dto.holding.HoldingImportRow;
 import com.lilac.domain.dto.holding.HoldingSellRequest;
+import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.ledger.HoldingLedgerReplayer;
 import com.lilac.domain.vo.HoldingImportResultVO;
+import com.lilac.enums.HoldingChangeType;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
+import com.lilac.mapper.HoldingChangeMapper;
 import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.FundSnapshotService;
@@ -21,6 +25,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,6 +59,11 @@ public class HoldingImportServiceImpl implements HoldingImportService {
      */
     private static final String CONVERT_IN_SUFFIX = "#IN";
 
+    /**
+     * 金额比较的小数位，账单金额到分
+     */
+    private static final int MONEY_SCALE = 2;
+
     @Resource
     private HoldingService holdingService;
 
@@ -68,6 +78,12 @@ public class HoldingImportServiceImpl implements HoldingImportService {
 
     @Resource
     private FundNetWorthService fundNetWorthService;
+
+    @Resource
+    private HoldingChangeMapper holdingChangeMapper;
+
+    @Resource
+    private HoldingLedgerReplayer ledgerReplayer;
 
     /**
      * 整批导入：先按基金分组，每组一个事务，失败只跳过该组，其余照常写入
@@ -92,7 +108,13 @@ public class HoldingImportServiceImpl implements HoldingImportService {
             String label = labelOf(unit, nameByKey);
             String failure;
             try {
-                failure = transactionTemplate.execute(status -> applyUnit(unit));
+                failure = transactionTemplate.execute(status -> {
+                    // 以账单为准时先清掉该基金的手工记录，否则聚合笔与明细笔会重复计入
+                    if (Boolean.TRUE.equals(request.getReplaceManual())) {
+                        purgeManualChanges(unit);
+                    }
+                    return applyUnit(unit);
+                });
             } catch (RuntimeException e) {
                 // 这一组的写入已整体回滚，只跳过它自己，其他基金继续
                 log.warn("账单导入第 {} 只基金回滚：{}", label, e.getMessage(), e);
@@ -120,6 +142,202 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         vo.setNote(noteOf(imported, skippedFunds));
         log.info("账单批量导入完成，写入 {} 行，跳过基金 {}", imported, skippedFunds);
         return vo;
+    }
+
+    /**
+     * 删掉该组基金的手工录入流水，只留带交易号的导入记录
+     *
+     * <p>手工录入的是聚合笔、账单是明细笔，两者没有交易号可配对；不先清掉，同一笔钱会记两遍。
+     * 审计说明行不参与回放，保持不动以免历史断档。</p>
+     *
+     * @param unit 同一只基金（或一对转换基金）的全部行
+     */
+    /**
+     * 删掉该组基金里与账单重叠的手工流水，保留账单覆盖不到的补录
+     *
+     * <p>手工录入没有交易号，与账单明细无法配对；但账单里没有的补录（分红再投、转换转入、
+     * 理财筛漏掉的记录）也不能一起删，否则份额会凭空少一块。</p>
+     *
+     * @param unit 同一只基金（或一对转换基金）的全部行
+     */
+    private void purgeManualChanges(List<HoldingImportRow> unit) {
+        Map<String, List<HoldingImportRow>> byKey = new LinkedHashMap<>();
+        for (HoldingImportRow row : unit) {
+            if (row.getVarietyKey() != null) {
+                byKey.computeIfAbsent(row.getVarietyKey(), key -> new ArrayList<>()).add(row);
+            }
+        }
+        for (Map.Entry<String, List<HoldingImportRow>> entry : byKey.entrySet()) {
+            String key = entry.getKey();
+            List<HoldingChange> manual = new ArrayList<>();
+            for (HoldingChange change : holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                    .eq(HoldingChange::getVarietyKey, key))) {
+                boolean noTradeNo = change.getTradeNo() == null || change.getTradeNo().isBlank();
+                if (noTradeNo && !isAuditNote(change.getNote())) {
+                    manual.add(change);
+                }
+            }
+            if (manual.isEmpty()) {
+                continue;
+            }
+            List<HoldingChange> overlapped = overlappedWith(manual, entry.getValue());
+            for (HoldingChange change : overlapped) {
+                holdingChangeMapper.deleteById(change.getId());
+            }
+            if (!overlapped.isEmpty()) {
+                // 流水变了，批次要按剩下的账本重放回去
+                ledgerReplayer.rebuildOrFail(key);
+            }
+            log.info("以账单为准 key={} 清除重叠手工流水 {} 条，保留补录 {} 条", key,
+                    overlapped.size(), manual.size() - overlapped.size());
+        }
+    }
+
+    /**
+     * 从手工流水里挑出与账单重叠的那些：按基金核对总额，账单覆盖到的部分才删
+     *
+     * <p>手工录的是聚合笔（一笔 30 元），账单是明细笔（20 + 10 两笔），逐行按金额对不上。
+     * 所以按方向汇总比较总额：账单买入了多少，就只清除等额的手工买入，多出来的手工补录
+     * （分红再投、转换转入、理财筛漏掉的记录）一律保留。</p>
+     *
+     * @param manual 该基金的手工流水
+     * @param rows   账单里该基金的行
+     * @return 与账单重叠的手工流水
+     */
+    private List<HoldingChange> overlappedWith(List<HoldingChange> manual, List<HoldingImportRow> rows) {
+        BigDecimal billBuyByDate = BigDecimal.ZERO;
+        BigDecimal billSellByDate = BigDecimal.ZERO;
+        for (HoldingImportRow row : rows) {
+            BigDecimal amount = billAmountOf(row);
+            if (amount.signum() <= 0) {
+                continue;
+            }
+            String action = row.getAction() == null ? "" : row.getAction().toUpperCase();
+            if ("SELL".equals(action) || "CONVERT".equals(action)) {
+                billSellByDate = billSellByDate.add(amount);
+            } else {
+                billBuyByDate = billBuyByDate.add(amount);
+            }
+        }
+        BigDecimal billBuy = billBuyByDate;
+        BigDecimal billSell = billSellByDate;
+
+        // 按「与账单交易日最近」排序：聚合成一笔的手工记录，日期通常落在其中某笔明细上
+        List<HoldingImportRow> ordered = new ArrayList<>(rows);
+        List<HoldingChange> candidates = new ArrayList<>();
+        for (HoldingChange change : manual) {
+            if (!backfillOnly(change)) {
+                candidates.add(change);
+            }
+        }
+        candidates.sort(Comparator.comparing(
+                (HoldingChange change) -> distanceToBill(change, ordered))
+                .thenComparing(HoldingChange::getId));
+
+        List<HoldingChange> overlapped = new ArrayList<>();
+        for (HoldingChange change : candidates) {
+            BigDecimal amount = amountOf(change);
+            if (amount.signum() <= 0) {
+                continue;
+            }
+            if (change.getChangeType() == HoldingChangeType.BUY) {
+                // 账单买入额度够覆盖这一笔才删；不够说明是账单之外的补录，留着
+                if (billBuy.compareTo(amount) >= 0) {
+                    overlapped.add(change);
+                    billBuy = billBuy.subtract(amount);
+                }
+                continue;
+            }
+            if (billSell.compareTo(amount) >= 0) {
+                overlapped.add(change);
+                billSell = billSell.subtract(amount);
+            }
+        }
+        return overlapped;
+    }
+
+    /**
+     * 算手工流水与最近一笔账单交易相隔的天数，越小说明越可能是同一笔
+     *
+     * @param change 手工流水
+     * @param rows   账单行
+     * @return 最近距离天数，没有可比日期时给一个很大的值
+     */
+    private long distanceToBill(HoldingChange change, List<HoldingImportRow> rows) {
+        if (change.getOpenDate() == null) {
+            return Long.MAX_VALUE;
+        }
+        long best = Long.MAX_VALUE;
+        for (HoldingImportRow row : rows) {
+            if (row.getTradeDate() == null) {
+                continue;
+            }
+            long days = Math.abs(row.getTradeDate().toEpochDay() - change.getOpenDate().toEpochDay());
+            best = Math.min(best, days);
+        }
+        return best;
+    }
+
+    /**
+     * 判断某条手工流水是否为账单里不可能有的补录
+     *
+     * <p>转换转入、红利再投、现金分红这几类在「买入/卖出」账单里没有对应记录，
+     * 无论总额多少都必须保留，否则份额会凭空少一块。</p>
+     *
+     * @param change 手工流水
+     * @return 属于补录返回 true
+     */
+    private boolean backfillOnly(HoldingChange change) {
+        String note = change.getNote();
+        if (note == null) {
+            return false;
+        }
+        return note.contains("基金转换转入") || note.contains("红利再投") || note.contains("分红再投");
+    }
+
+    /**
+     * 取一条账单行的金额：手填份额时按份额乘净值算
+     *
+     * @param row 账单行
+     * @return 金额，算不出时返回 0
+     */
+    private BigDecimal billAmountOf(HoldingImportRow row) {
+        if (row.getAmount() != null && row.getAmount().signum() > 0) {
+            return row.getAmount();
+        }
+        if (row.getShares() != null && row.getUnitPrice() != null) {
+            return row.getShares().multiply(row.getUnitPrice())
+                    .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+        }
+        return BigDecimal.ZERO;
+    }
+
+    /**
+     * 取手工流水的金额，元
+     *
+     * @param change 流水
+     * @return 金额，缺字段时返回 0
+     */
+    private BigDecimal amountOf(HoldingChange change) {
+        if (change.getShares() == null || change.getUnitPrice() == null) {
+            return BigDecimal.ZERO;
+        }
+        return change.getShares().multiply(change.getUnitPrice())
+                .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+    }
+
+    /**
+     * 判断备注是否为系统自动生成的审计说明行
+     *
+     * @param note 备注
+     * @return 审计说明返回 true
+     */
+    private boolean isAuditNote(String note) {
+        if (note == null) {
+            return false;
+        }
+        return note.startsWith("更正批次") || note.startsWith("更正卖出记录")
+                || note.startsWith("撤销录入错误的批次");
     }
 
     /**

@@ -163,8 +163,8 @@ public class ReviewReportServiceImpl implements ReviewReportService {
             ReportRowVO row = new ReportRowVO();
             VarietyVO variety = varietyMap.get(error.getVarietyKey());
             row.setVarietyKey(error.getVarietyKey());
-            row.setVarietyCode(variety == null ? null : variety.getVarietyCode());
-            row.setVarietyName(variety == null ? error.getVarietyKey() : variety.getVarietyName());
+            row.setVarietyCode(variety == null ? codeOfKey(error.getVarietyKey()) : variety.getVarietyCode());
+            row.setVarietyName(variety == null ? fallbackName(error.getVarietyKey()) : variety.getVarietyName());
             row.setCategoryLabel(variety == null || variety.getCategory() == null ? "待确认"
                     : variety.getCategory().getLabel());
             row.setOutputTier(error.getOutputTier());
@@ -371,8 +371,8 @@ public class ReviewReportServiceImpl implements ReviewReportService {
     private List<String> errorHistoryRow(EstimateErrorVO error, VarietyVO variety,
                                          EstimateSnapshotVO snapshot) {
         return List.of(text(error.getTradeDate()),
-                text(variety == null ? null : variety.getVarietyCode()),
-                text(variety == null ? error.getVarietyKey() : variety.getVarietyName()),
+                text(variety == null ? codeOfKey(error.getVarietyKey()) : variety.getVarietyCode()),
+                text(variety == null ? fallbackName(error.getVarietyKey()) : variety.getVarietyName()),
                 text(variety == null || variety.getCategory() == null
                         ? null : variety.getCategory().getLabel()),
                 text(error.getOutputTier()), branchLabel(snapshot),
@@ -453,8 +453,32 @@ public class ReviewReportServiceImpl implements ReviewReportService {
      *
      * @return 业务主键到品种的映射
      */
-    private Map<String, VarietyVO> varietyMap() {
-        Map<String, VarietyVO> map = new LinkedHashMap<>();
+    /**
+     * 从品种业务主键里取代码，形如 OF:004253 取 004253
+     *
+     * @param varietyKey 业务主键
+     * @return 6 位代码，取不到返回 null
+     */
+    private String codeOfKey(String varietyKey) {
+        if (varietyKey == null) {
+            return null;
+        }
+        int index = varietyKey.indexOf(':');
+        return index >= 0 && index + 1 < varietyKey.length() ? varietyKey.substring(index + 1) : null;
+    }
+
+    /**
+     * 品种行已被删掉时的展示名，别让复盘里出现裸的 OF:004253
+     *
+     * @param varietyKey 业务主键
+     * @return 展示名
+     */
+    private String fallbackName(String varietyKey) {
+        String code = codeOfKey(varietyKey);
+        return code == null ? String.valueOf(varietyKey) : code + "（品种已删除）";
+    }
+
+    private Map<String, VarietyVO> varietyMap() {        Map<String, VarietyVO> map = new LinkedHashMap<>();
         List<VarietyVO> varieties = varietyService.listVariety(new VarietyQueryRequest());
         if (varieties == null) {
             return map;

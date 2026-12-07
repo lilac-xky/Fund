@@ -62,10 +62,12 @@ public class VarietyController {
     }
 
     /**
-     * 重置某品种的全部本地数据：清空持仓、变动、预估留存、误差与黄金 β，注册信息保留
+     * 重置某品种的本地数据：默认只清持仓与变动，复盘数据保留；确需清除时传 clearEstimate
      */
     @PostMapping("/reset")
-    public Result<String> reset(@RequestParam("varietyKey") String varietyKey) {
-        return Result.success(varietyService.resetVariety(varietyKey));
+    public Result<String> reset(@RequestParam("varietyKey") String varietyKey,
+                                @RequestParam(value = "clearEstimate", required = false,
+                                        defaultValue = "false") boolean clearEstimate) {
+        return Result.success(varietyService.resetVariety(varietyKey, clearEstimate));
     }
 }

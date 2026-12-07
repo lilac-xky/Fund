@@ -170,6 +170,16 @@ public class AlipayImportRow {
     private String ledgerWarning;
 
     /**
+     * 该基金库里已有手工录入记录（无交易号），导入前需决定是否以账单为准替换
+     */
+    private Boolean hasManualRecord;
+
+    /**
+     * 该基金库里已有手工记录时的手工金额合计，元
+     */
+    private BigDecimal manualAmount;
+
+    /**
      * 候选基金
      */
     @Data
