@@ -62,6 +62,10 @@ declare namespace API {
     autoConfirmed?: boolean
     /** 账目风险提示：卖出金额大于买入金额、分红再投未记账等会让份额对不上的情形 */
     ledgerWarning?: string
+    /** 该基金库里已有手工录入记录（无交易号），导入前需决定是否以账单为准替换 */
+    hasManualRecord?: boolean
+    /** 该基金库里已有手工记录时的手工金额合计，元 */
+    manualAmount?: number
   }
 
   type AuthStatusVO = {
@@ -1447,6 +1451,10 @@ declare namespace API {
   type HoldingImportRequest = {
     /** 待导入的行，服务端会按成交日重新排序，不依赖前端顺序 */
     rows?: HoldingImportRow[]
+    /** 是否以账单为准，先删掉本次涉及基金的手工录入记录（无交易号）再导入
+
+<p>手工录入的是聚合笔、账单是明细笔，两者无法按交易号配对，不删只会重复计入。</p> */
+    replaceManual?: boolean
   }
 
   type HoldingImportResultVO = {
@@ -2289,6 +2297,7 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
 
   type resetParams = {
     varietyKey: string
+    clearEstimate?: boolean
   }
 
   type ResultAuthStatusVO = {

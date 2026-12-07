@@ -309,6 +309,10 @@
                 <AppButton size="lg" :disabled="pullingNav" @click="pullSelectedNetWorth">
                   {{ pullingNav ? '补拉中…' : '补拉所选基金的净值' }}
                 </AppButton>
+                <label class="app-check">
+                  <input v-model="replaceManual" type="checkbox" />
+                  <span>以账单为准（先删掉所选基金的手工录入）</span>
+                </label>
                 <span v-if="submitNote" class="app-order__reason">{{ submitNote }}</span>
               </div>
             </AppGroup>
@@ -709,6 +713,9 @@ const resolving = ref(new Set<string>())
 
 /** 正在补拉净值 */
 const pullingNav = ref(false)
+
+/** 导入时是否以账单为准，先删掉所选基金的手工录入记录 */
+const replaceManual = ref(true)
 
 /** 当前展开手填代码的标识，行内用 seq、身份栏用聚合键 */
 const codeEntrySeq = ref<string | number | null>(null)
@@ -1329,7 +1336,11 @@ async function onSubmit(): Promise<void> {
     return
   }
   try {
-    const result = await importBatch({ rows: picked.map(toImportRow) })
+    // 生成层还没带上 replaceManual 与手工记录字段，按实际契约断言
+    const result = await importBatch({
+      rows: picked.map(toImportRow),
+      replaceManual: replaceManual.value,
+    } as API.HoldingImportRequest)
     const vo = result.data
     // 只有写入成功的行才从待确认里移走；被跳过的基金原样留着等处理
     const failedSeqs = new Set(

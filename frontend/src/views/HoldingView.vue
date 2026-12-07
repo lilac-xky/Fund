@@ -733,8 +733,9 @@
               <span class="app-change__note">{{ row.note }}</span>
             </div>
             <span class="app-change__ops">
+              <!-- 更正只排除自动生成的说明行；导入的买入没有备注，按 note 判断会把它们挡掉 -->
               <button
-                v-if="row.note && !row.note.includes('更正')"
+                v-if="!isAuditNote(row)"
                 type="button"
                 class="app-cell__link"
                 @click="startEditChange(row)"
@@ -742,7 +743,7 @@
                 更正
               </button>
               <button
-                v-if="row.changeType === 'BUY' && row.note && !row.note.includes('更正')"
+                v-if="row.changeType === 'BUY' && !isAuditNote(row)"
                 type="button"
                 class="app-cell__link"
                 @click="onDeleteChange(row)"
@@ -819,10 +820,10 @@
           <!-- 清空入口放在弹层头部：录错太多时整只推倒重录，比逐批次撤销快 -->
           <div class="app-reset">
             <div class="app-reset__tx">
-              <b>清空该基金的全部本地记录</b>
+              <b>清空该基金的持仓与变动记录</b>
               <span>
-                删除持仓批次、变动历史、预估留存、误差与黄金 β；品种本身（名称、代码、类型）保留，
-                净值序列是公共数据不清。
+                删除持仓批次与变动历史；品种本身（名称、代码、类型）、净值序列与复盘数据（预估留存、误差历史）
+                都保留。
               </span>
             </div>
             <AppButton size="sm" :disabled="resetting" @click="onResetVariety">
@@ -1580,6 +1581,16 @@ async function showChanges(item: API.HoldingVarietyVO): Promise<void> {
   }
 }
 
+/** 是否为系统自动生成的审计说明行，这类行不提供更正入口 */
+function isAuditNote(row: API.HoldingChangeVO): boolean {
+  const note = row.note ?? ''
+  return (
+    note.includes('更正批次') ||
+    note.includes('更正卖出记录') ||
+    note.includes('撤销录入错误的批次')
+  )
+}
+
 /** 进入更正态，买入与卖出共用一套表单，字段按类型显隐 */
 function startEditChange(row: API.HoldingChangeVO): void {
   editingSell.value = row
@@ -1722,11 +1733,11 @@ async function onResetClosed(item: HoldingVarietyDisplay): Promise<void> {
     return
   }
   const label = item.varietyName ?? key
-  if (!window.confirm(`确认清空「${label}」的全部记录？此操作不可撤销。`)) {
+  if (!window.confirm(`确认清空「${label}」的持仓与变动记录？复盘数据不受影响，此操作不可撤销。`)) {
     return
   }
   try {
-    await resetVarietyApi({ varietyKey: key } as unknown as API.resetParams)
+    await resetVarietyApi({ varietyKey: key, clearEstimate: false } as unknown as API.resetParams)
     ElMessage.success('已清空')
     await loadClosed()
     await loadAll()
@@ -1797,7 +1808,7 @@ function openBatches(item: HoldingVarietyDisplay): void {
   batchOf.value = item as Omit<HoldingVarietyDisplay, 'batches'> & { batches?: HoldingBatchVO[] }
 }
 
-/** 清空该品种的全部本地记录，品种注册与净值序列保留；二次确认后才发请求 */
+/** 清空该品种的持仓与变动记录，品种注册与净值序列保留；复盘数据默认不动 */
 async function onResetVariety(): Promise<void> {
   const item = batchOf.value
   const key = item?.varietyKey
@@ -1805,13 +1816,16 @@ async function onResetVariety(): Promise<void> {
     return
   }
   const label = item?.varietyName ?? key
-  if (!window.confirm(`确认清空「${label}」的全部持仓、变动与预估留存？此操作不可撤销。`)) {
+  if (!window.confirm(`确认清空「${label}」的全部持仓与变动？复盘数据不受影响，此操作不可撤销。`)) {
     return
   }
   resetting.value = true
   try {
     // 生成层里 resetParams 有两份（参数重置与品种重置同名），TS 认成了 group 那份，这里按实际契约断言
-    const result = await resetVarietyApi({ varietyKey: key } as unknown as API.resetParams)
+    const result = await resetVarietyApi({
+      varietyKey: key,
+      clearEstimate: false,
+    } as unknown as API.resetParams)
     ElMessage.success(result.data ? String(result.data) : '已清空，可以重新录入')
     batchOf.value = null
     await loadAll()
