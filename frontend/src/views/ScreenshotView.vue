@@ -192,6 +192,13 @@
                       >
                     </div>
                     <p v-if="row.reason" class="app-order__reason">{{ row.reason }}</p>
+                    <!-- 账目风险：卖出金额大于买入、分红再投没记账，这两类必须在导入前处理 -->
+                    <p
+                      v-if="ledgerWarningOf(row)"
+                      class="app-order__reason app-order__reason--warn"
+                    >
+                      {{ ledgerWarningOf(row) }}
+                    </p>
 
                     <!-- 识别结果：直接告诉使用者「系统认为这是哪一只」，由他自己决定对不对 -->
                     <div v-if="row.varietyName || row.fundCode" class="app-order__pick">
@@ -1122,6 +1129,16 @@ function feeOf(row: API.AlipayImportRow): number {
 }
 
 /**
+ * 取后端给的账目风险提示，无风险时为空串
+ *
+ * @param row 待确认行
+ * @returns 提示文案
+ */
+function ledgerWarningOf(row: API.AlipayImportRow): string {
+  return row.ledgerWarning ?? ''
+}
+
+/**
  * 就地改转换行的手续费，并同步重算转出所得，避免份额反推偏小
  *
  * @param row 待确认行
@@ -1289,7 +1306,7 @@ function pickCandidate(row: API.AlipayImportRow, fundCode: string): void {
 }
 
 /**
- * 提交勾选的行，整批一次请求，服务端按成交日重排并在同一事务内回放
+ * 提交勾选的行，一次请求，服务端按基金分组各走一个事务，某只基金不合只跳过它自己
  *
  * @returns 无
  */
@@ -1314,16 +1331,33 @@ async function onSubmit(): Promise<void> {
   try {
     const result = await importBatch({ rows: picked.map(toImportRow) })
     const vo = result.data
-    const doneSeqs = new Set(picked.map((row) => row.seq ?? -1))
-    // 整批要么全进要么全不进，成功才把行从待确认里移走
-    if (vo?.note?.includes('整批未写入')) {
-      const bad = vo.rows?.find((item) => item.success === false)
-      submitNote.value = `${bad?.varietyName ?? '某一行'}：${bad?.message ?? vo.note}`
+    // 只有写入成功的行才从待确认里移走；被跳过的基金原样留着等处理
+    const failedSeqs = new Set(
+      (vo?.rows ?? []).filter((item) => item.success === false).map((item) => item.seq ?? -1),
+    )
+    const resolvedSeqs = new Set(
+      picked.map((row) => row.seq ?? -1).filter((seq) => !failedSeqs.has(seq)),
+    )
+    if (!resolvedSeqs.size) {
+      const firstBad = (vo?.rows ?? []).find((item) => item.success === false)
+      submitNote.value = vo?.note
+        ? `${vo.note}${firstBad?.message ? `；首个原因：${firstBad.message}` : ''}`
+        : importFailHint('全部行都未写入')
       return
     }
-    orders.value = orders.value.filter((row) => row.seq == null || !doneSeqs.has(row.seq))
-    selectedSeqs.value = selectedSeqs.value.filter((seq) => !doneSeqs.has(seq))
-    ElMessage.success(`已导入 ${vo?.importedCount ?? picked.length} 条`)
+    orders.value = orders.value.filter((row) => row.seq == null || !resolvedSeqs.has(row.seq))
+    selectedSeqs.value = selectedSeqs.value.filter((seq) => !resolvedSeqs.has(seq))
+    ElMessage.success(`已导入 ${vo?.importedCount ?? resolvedSeqs.size} 条`)
+    if (failedSeqs.size) {
+      const skipped = [
+        ...new Set(
+          (vo?.rows ?? [])
+            .filter((item) => item.success === false)
+            .map((item) => item.varietyName ?? '某只基金'),
+        ),
+      ]
+      submitNote.value = `以下基金因数据不合被跳过，其余已写入：${skipped.join('、')}`
+    }
   } catch (error) {
     submitNote.value = importFailHint(messageOf(error))
   } finally {
@@ -1341,7 +1375,7 @@ function importFailHint(raw: string): string {
   if (raw.includes('净值')) {
     return `${raw}。解决办法：打开一次「持仓」总览页让它拉净值，或到持仓页手动补录这一笔`
   }
-  return `导入失败，整批未写入：${raw}`
+  return `导入失败：${raw}`
 }
 
 /**

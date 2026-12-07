@@ -60,6 +60,8 @@ declare namespace API {
     orphanTransfer?: boolean
     /** 是否可以免人工确认：名称唯一命中已注册品种，且金额能整除当日净值到分 */
     autoConfirmed?: boolean
+    /** 账目风险提示：卖出金额大于买入金额、分红再投未记账等会让份额对不上的情形 */
+    ledgerWarning?: string
   }
 
   type AuthStatusVO = {
@@ -1535,6 +1537,8 @@ declare namespace API {
     note?: string
     /** 是否清空该品种全部剩余份额，账单标注「清仓」时用它，差额不足一份也一并卖掉 */
     clearAll?: boolean
+    /** 是否容忍按金额反算出的份额小幅超出，账单导入时置真，手工填份额一律为假 */
+    tolerateShortfall?: boolean
   }
 
   type HoldingSummaryVO = {
