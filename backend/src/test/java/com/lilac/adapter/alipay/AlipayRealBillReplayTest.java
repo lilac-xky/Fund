@@ -95,10 +95,10 @@ class AlipayRealBillReplayTest {
     }
 
     /**
-     * 所有转换行的转入日必须严格晚于转出日，不能有同日
+     * 所有转换行的两侧净值日必须是同一交易日，只有临近收盘的极少数才会跨日
      */
     @Test
-    void everyConvertHasLaterTransferInDate() throws Exception {
+    void everyConvertSharesOneTradingDay() throws Exception {
         List<AlipayImportRow> rows = previewAll();
 
         List<AlipayImportRow> converts = rows.stream()
@@ -107,7 +107,8 @@ class AlipayRealBillReplayTest {
         assertThat(converts).allSatisfy(row -> {
             assertThat(row.getTransferOutDate()).isNotNull();
             assertThat(row.getTransferInDate()).isNotNull();
-            assertThat(row.getTransferInDate()).isAfter(row.getTransferOutDate());
+            // 转入不得早于转出：跨日只可能是 15 点后顺延
+            assertThat(row.getTransferInDate()).isAfterOrEqualTo(row.getTransferOutDate());
         });
     }
 
@@ -191,6 +192,7 @@ class AlipayRealBillReplayTest {
         System.out.println("抽样核对：" + convert.getReason());
         assertThat(convert.getOrderDate()).isEqualTo(LocalDate.of(2026, 8, 6));
         assertThat(convert.getTransferOutDate()).isEqualTo(LocalDate.of(2026, 8, 6));
-        assertThat(convert.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 7));
+        // 14:54 下单，两侧同为 08-06
+        assertThat(convert.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 6));
     }
 }

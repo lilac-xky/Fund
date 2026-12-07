@@ -129,10 +129,8 @@ public class AlipayFundClassifier {
             LocalTime orderTime = orderTimeOf(row, orderDate);
             order.setOrderDate(orderDate);
             order.setConfirmDate(confirmDateOf(order.getAction(), orderDate, orderTime));
-            // 转换转入侧按 T+1 确认，与转出侧分开，不能共用同一个日期
-            order.setTransferInDate(order.getAction() == AlipayAction.CONVERT
-                    ? tradingDayResolver.nextTradingDay(order.getConfirmDate())
-                    : order.getConfirmDate());
+            // 转换两侧同一个净值日：例外只有临近收盘的极少数（见 invertedSide 注释）
+            order.setTransferInDate(order.getConfirmDate());
             fillFundNames(order, product);
             // 退款行记下它冲销的是同交易号上的原动作，上层据此抵消
             if (order.getAction() == AlipayAction.REFUND) {
@@ -163,7 +161,6 @@ public class AlipayFundClassifier {
         target.setCreatedTime(order.getCreatedTime());
         target.setTradeDate(order.getTradeDate());
         target.setOrderDate(order.getOrderDate());
-        // 转入侧比转出侧晚一个交易日，这一条是与支付宝记录详情逐项核对过的
         target.setConfirmDate(order.getTransferInDate());
         target.setTransferInDate(order.getTransferInDate());
         target.setFundName(order.getTargetFundName());
@@ -351,7 +348,6 @@ public class AlipayFundClassifier {
         }
         return tradingDayResolver.confirmDateOf(orderDate, orderTime);
     }
-
     /**
      * 取真实下单日：交易号前 8 位可信时用它，否则退回创建时间的日期
      *

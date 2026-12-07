@@ -138,6 +138,6 @@ class AlipayConvertRefundMergeTest {
         assertThat(convert.getReason()).contains("转出净值日");
         assertThat(convert.getReason()).contains("转入净值日");
         assertThat(convert.getTransferOutDate()).isEqualTo(java.time.LocalDate.of(2026, 8, 6));
-        assertThat(convert.getTransferInDate()).isEqualTo(java.time.LocalDate.of(2026, 8, 7));
+        assertThat(convert.getTransferInDate()).isEqualTo(java.time.LocalDate.of(2026, 8, 6));
     }
 }

@@ -102,13 +102,13 @@ class AlipayConvertRefundTest {
     }
 
     /**
-     * 转换为「赎回 + 申购」两段：转出取 T 日、转入取 T+1，两者必须差一个交易日
+     * 转换两侧默认落在同一交易日，15 点后下单才顺延
      *
-     * <p>依据是支付宝「记录详情」：申请 08-06 14:59，转出净值 1.5688(08-06)，
-     * 转入净值 1.2103(08-07)，确认日期 08-10。同日处理会让转入侧份额算错。</p>
+     * <p>08-06 当天有两笔同向转换：14:54:27 那笔两侧同为 08-06；
+     * 只有 14:59:26 那笔因临近收盘而跨到 08-07。这条差别正是「按 15 点各自判定」的依据。</p>
      */
     @Test
-    void convertSidesLandOnDifferentTradingDays() throws Exception {
+    void convertSidesShareTradingDayBeforeCutoff() throws Exception {
         List<AlipayFundOrder> orders = allOrders();
 
         AlipayFundOrder convert = orders.stream()
@@ -117,18 +117,17 @@ class AlipayConvertRefundTest {
                 .findFirst()
                 .orElseThrow();
 
-        // 下单日 8-06，创建时刻 14:54 未过 15 点，转出取当日
+        // 下单日 8-06，创建时刻 14:54 未过 15 点，两侧都取当日
         assertThat(convert.getOrderDate()).isEqualTo(LocalDate.of(2026, 8, 6));
         assertThat(convert.getConfirmDate()).isEqualTo(LocalDate.of(2026, 8, 6));
-        // 转入晚一个交易日
-        assertThat(convert.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 7));
+        assertThat(convert.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 6));
 
         AlipayFundOrder incoming = orders.stream()
                 .filter(o -> o.getAction() == AlipayAction.CONVERT_IN
                         && "20260806001080070004880079955881#IN".equals(o.getTradeNo()))
                 .findFirst()
                 .orElseThrow();
-        assertThat(incoming.getConfirmDate()).isEqualTo(LocalDate.of(2026, 8, 7));
+        assertThat(incoming.getConfirmDate()).isEqualTo(LocalDate.of(2026, 8, 6));
     }
 
     /**

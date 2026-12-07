@@ -216,8 +216,8 @@ class AlipayBillParserTest {
         // 下单时刻不可信，按当日处理，不能因创建时间 12:04 之类瞎推
         assertThat(convert.getOrderTime()).isNull();
         assertThat(convert.getConfirmDate()).isEqualTo(LocalDate.of(2026, 8, 6));
-        // 转入侧仍是 T+1
-        assertThat(convert.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 7));
+        // 转换两侧同一天，只有临近收盘的极少数才会跨日
+        assertThat(convert.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 6));
     }
 
     /**

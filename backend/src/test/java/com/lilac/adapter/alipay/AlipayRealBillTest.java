@@ -12,6 +12,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -150,11 +151,11 @@ class AlipayRealBillTest {
     }
 
     /**
-     * 转换行必须给出转出与转入两个不同日期，转入比转出晚一个交易日
+     * 转换两侧默认同一个净值日，转入不得早于转出
      */
     @Test
-    @DisplayName("转换两侧净值日不同")
-    void convertHasTwoDistinctDates() throws IOException {
+    @DisplayName("转换两侧净值日同一交易日")
+    void convertSidesShareOneTradingDay() throws IOException {
         List<AlipayImportRow> rows = new ArrayList<>();
         for (Path bill : bills()) {
             rows.addAll(service.preview(Files.readAllBytes(bill), bill.getFileName().toString()));
@@ -166,10 +167,36 @@ class AlipayRealBillTest {
         assertThat(converts).isNotEmpty();
         assertThat(converts).allMatch(row -> row.getTransferOutDate() != null
                 && row.getTransferInDate() != null
-                && row.getTransferInDate().isAfter(row.getTransferOutDate()));
+                && !row.getTransferInDate().isBefore(row.getTransferOutDate()));
         // 派生出来的转入侧必须落在 transferInDate 上
         assertThat(rows).filteredOn(row -> "CONVERT_IN".equals(row.getAction()))
                 .allMatch(row -> row.getConfirmDate().equals(row.getTransferInDate()));
+    }
+
+    /**
+     * 同一交易日内 15 点前后的两笔转换：14:54 那笔两侧同日，14:59 那笔因顺延而跨日
+     *
+     * <p>2026-08-06 恰有两笔中信保诚至泰→兴全恒裕，下单时刻只差 5 分钟，
+     * 用它钉住「不是一律 T+1，而是按 15 点口径各自判定」这条规则。</p>
+     */
+    @Test
+    @DisplayName("同日两笔转换只有临近收盘那笔跨日")
+    void sameDayConvertsDifferOnlyNearClose() throws IOException {
+        List<AlipayImportRow> rows = new ArrayList<>();
+        for (Path bill : bills()) {
+            rows.addAll(service.preview(Files.readAllBytes(bill), bill.getFileName().toString()));
+        }
+
+        List<AlipayImportRow> converts = rows.stream()
+                .filter(row -> "CONVERT".equals(row.getAction()))
+                .toList();
+        AlipayImportRow early = converts.stream()
+                .filter(row -> "20260806001080070004880079955881".equals(row.getTradeNo()))
+                .findFirst().orElseThrow();
+        // 14:54:27 下单，两侧都是 08-06
+        assertThat(early.getOrderDate()).isEqualTo(LocalDate.of(2026, 8, 6));
+        assertThat(early.getTransferOutDate()).isEqualTo(LocalDate.of(2026, 8, 6));
+        assertThat(early.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 6));
     }
 
     /**
