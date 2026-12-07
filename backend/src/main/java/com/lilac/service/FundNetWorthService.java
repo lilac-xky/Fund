@@ -36,4 +36,12 @@ public interface FundNetWorthService {
      * @return 最新净值日期，无数据返回 null
      */
     LocalDate latestDate(String fundCode);
+
+    /**
+     * 查询某只基金在库内的最早净值日期
+     *
+     * @param fundCode 6 位基金代码
+     * @return 最早净值日期，无数据返回 null
+     */
+    LocalDate earliestDate(String fundCode);
 }

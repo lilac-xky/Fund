@@ -25,6 +25,7 @@ import com.lilac.exception.BusinessException;
 import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.FundCatalogService;
 import com.lilac.service.FundDisambiguateService;
+import com.lilac.service.FundSnapshotService;
 import com.lilac.service.HoldingService;
 import com.lilac.utils.ThrowUtils;
 import com.mybatisflex.core.query.QueryWrapper;
@@ -73,6 +74,9 @@ public class FundDisambiguateServiceImpl implements FundDisambiguateService {
 
     @Resource
     private HoldingService holdingService;
+
+    @Resource
+    private FundSnapshotService fundSnapshotService;
 
     /**
      * 按 6 位代码返回候选列表与身份回显
@@ -184,10 +188,42 @@ public class FundDisambiguateServiceImpl implements FundDisambiguateService {
         saveRequest.setTrackIndexCode(trackIndexCode);
         saveRequest.setConfirmed(Boolean.TRUE);
         saveVariety(saveRequest);
+        // 注册完立刻拉一遍净值：账单导入按金额折算份额依赖它，
+        // 不拉的话新确认的基金在净值库里是空的，第一笔导入必然失败
+        warmUpNetWorth(code);
 
         Variety saved = varietyMapper.selectOneByQuery(QueryWrapper.create()
                 .eq(Variety::getVarietyKey, saveRequest.getVarietyKey()));
         return BeanUtil.copyProperties(saved, VarietyVO.class);
+    }
+
+    /**
+     * 按代码补拉净值，供导入前或缺数据时手动触发
+     *
+     * @param code 6 位基金代码
+     * @return 新增净值条数，拉取失败返回 -1
+     */
+    @Override
+    public int refreshNetWorth(String code) {
+        if (code == null || code.isBlank()) {
+            return -1;
+        }
+        return fundSnapshotService.refreshNetWorth(code.trim());
+    }
+
+    /**
+     * 注册后预热净值，拉取失败不影响确认结果，只是导入时会提示补数据
+     *
+     * @param code 6 位代码
+     */
+    private void warmUpNetWorth(String code) {
+        try {
+            int added = fundSnapshotService.refreshNetWorth(code);
+            log.info("确认身份后预热净值 code={} 新增 {} 条", code, added);
+        } catch (RuntimeException e) {
+            // 预热失败不该让确认身份失败，使用者还能手工补份额
+            log.warn("确认身份后预热净值失败 code={}：{}", code, e.getMessage());
+        }
     }
 
     /**

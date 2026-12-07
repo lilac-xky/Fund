@@ -17,4 +17,12 @@ public interface AlipayImportService {
      * @return 待确认行
      */
     List<AlipayImportRow> preview(byte[] bytes, String fileName);
+
+    /**
+     * 判定某行能否免人工确认：名称唯一命中已注册品种，且金额能整除当日净值到分
+     *
+     * @param row 待确认行
+     * @return 免确认返回 true
+     */
+    Boolean autoConfirmable(AlipayImportRow row);
 }

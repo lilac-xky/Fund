@@ -50,6 +50,26 @@ public class AlipayImportRow {
     private String varietyKey;
 
     /**
+     * 匹配到的品种名称，用于让使用者确认「识别出来的是哪一只」
+     */
+    private String varietyName;
+
+    /**
+     * 匹配到的品种类型，一并展示给人核对
+     */
+    private String varietyType;
+
+    /**
+     * 是否已经确认过身份：已注册且 confirmed 为真
+     */
+    private Boolean identityConfirmed;
+
+    /**
+     * 该行是否需要使用者先确认身份才能导入
+     */
+    private Boolean needsIdentity;
+
+    /**
      * 匹配候选，多个时由人工选
      */
     private List<Candidate> candidates = new ArrayList<>();
@@ -75,22 +95,47 @@ public class AlipayImportRow {
     private BigDecimal refundAmount;
 
     /**
-     * 转换转出所得合计，等于账单金额加找零，元
+     * 转换转出手续费，元；账单没有这一列，需人工补填才能算准份额
+     */
+    private BigDecimal feeAmount;
+
+    /**
+     * 转换转入金额，等于账单金额；转入份额按它除以转入净值折算
+     */
+    private BigDecimal transferInAmount;
+
+    /**
+     * 转换转出所得，等于账单金额加找零加手续费；转出份额按它除以转出净值反算
      */
     private BigDecimal transferOutAmount;
 
     /**
-     * 下单时间
+     * 转出侧成交净值日，按 15 点口径与交易日历换算
      */
-    private LocalDateTime orderTime;
+    private LocalDate transferOutDate;
 
     /**
-     * 按 15 点口径换算的净值确认日
+     * 转入侧成交净值日，比转出侧晚一个交易日
+     */
+    private LocalDate transferInDate;
+
+    /**
+     * 兼容旧字段，等于转出侧成交净值日
      */
     private LocalDate confirmDate;
 
     /**
-     * 该行状态：可导入 / 待补信息 / 已存在 / 已抵消
+     * 下单日，取交易号前 8 位
+     */
+    private LocalDate orderDate;
+
+    /**
+     * 下单时间，账单的创建时间不是下单时刻时为 null
+     */
+    private LocalDateTime orderTime;
+
+    /**
+     * 该行状态：可导入 / 待注册 / 待选择 / 未匹配 / 仅留档 / 未识别 / 已导入
      */
     private String status;
 
@@ -103,6 +148,26 @@ public class AlipayImportRow {
      * 是否默认为勾选状态
      */
     private Boolean selectable;
+
+    /**
+     * 商品名形态是否被识别，false 时该行只是留档，不能导入
+     */
+    private Boolean formRecognized;
+
+    /**
+     * 该笔是否只有转入侧、没有转出侧，需要人工补一笔转出
+     */
+    private Boolean orphanTransfer;
+
+    /**
+     * 是否可以免人工确认：名称唯一命中已注册品种，且金额能整除当日净值到分
+     */
+    private Boolean autoConfirmed;
+
+    /**
+     * 账目风险提示：卖出金额大于买入金额、分红再投未记账等会让份额对不上的情形
+     */
+    private String ledgerWarning;
 
     /**
      * 候选基金

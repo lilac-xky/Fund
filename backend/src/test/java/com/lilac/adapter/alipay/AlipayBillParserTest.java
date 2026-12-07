@@ -8,7 +8,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.Charset;
-import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
@@ -73,6 +72,20 @@ class AlipayBillParserTest {
     }
 
     /**
+     * 「最近修改时间」列必须解析出来，它是判断创建时间是否可信的唯一依据
+     */
+    @Test
+    @DisplayName("最近修改时间被解析")
+    void parsesModifiedTime() {
+        String body = tradeRow("2026081000000000000001", "2026/8/10 12:04", "2026/8/7 12:05",
+                "蚂蚁财富-某基金-买入", "10");
+        List<AlipayBillRow> rows = parser.parse(bytesOf(HEAD + HEADER + body));
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).getModifiedTime()).hasToString("2026-08-07T12:05");
+    }
+
+    /**
      * 买入、卖出、分红、转换、退款五种形态都要能识别出对应动作
      */
     @Test
@@ -99,6 +112,38 @@ class AlipayBillParserTest {
     }
 
     /**
+     * 转换的三种书写形态都要识别成 CONVERT，括号与破折号不得参与判断
+     *
+     * <p>支付宝真实账单里同时存在 `[转换至]`（U+005B）与 `-「转换至」-`（U+300C），
+     * 旧实现只认前者，后者整行被判为未识别而漏掉。</p>
+     */
+    @Test
+    @DisplayName("转换的多种括号写法都能识别")
+    void convertFormsAllRecognized() {
+        Map<String, AlipayFundOrder> byNo = byTradeNo(
+                // 形态 A：半角方括号
+                row("2026081000000000000101", "2026/8/6 14:54",
+                        "蚂蚁财富-中信保诚至泰中短债债券C[转换至]兴全恒裕债券C", "654.63"),
+                // 形态 C：书名号 + 破折号 + 转入成功
+                row("2026081000000000000102", "2026/8/10 12:04",
+                        "蚂蚁财富-华泰柏瑞中证红利低波动ETF联接C-「转换至」-兴全恒裕债券C-转入成功", "292.76"),
+                // 形态 B：全角方括号
+                row("2026081000000000000103", "2026/8/6 14:54",
+                        "蚂蚁财富-中信保诚至泰中短债债券C［转换至］兴全恒裕债券C", "100.00"));
+
+        for (String no : List.of("2026081000000000000101", "2026081000000000000102",
+                "2026081000000000000103")) {
+            assertThat(byNo.get(no).getAction()).as(no).isEqualTo(AlipayAction.CONVERT);
+            assertThat(byNo.get(no).getTargetFundName()).as(no).isEqualTo("兴全恒裕债券C");
+        }
+        // 转出侧名称各不相同，逐条对齐原文
+        assertThat(byNo.get("2026081000000000000101").getFundName()).isEqualTo("中信保诚至泰中短债债券C");
+        assertThat(byNo.get("2026081000000000000102").getFundName())
+                .isEqualTo("华泰柏瑞中证红利低波动ETF联接C");
+        assertThat(byNo.get("2026081000000000000103").getFundName()).isEqualTo("中信保诚至泰中短债债券C");
+    }
+
+    /**
      * 动作词与平台前缀都要剥干净，转换行还要分出转入的那只
      */
     @Test
@@ -122,10 +167,6 @@ class AlipayBillParserTest {
      * 净值日的判定规则按动作分流：
      * 买入与转换的创建时刻可信，15 点后顺延到下一交易日；
      * 卖出的创建时刻是到账时间，不可用，固定取交易号那天。
-     *
-     * <p>实测依据：持仓里 6-05 15:18 那笔买入的成本价是 3.8413 = 6-08 净值（次一交易日），
-     * 证明买入 15 点后确实顺延；而 9-18 的卖出创建时间 9-21 15:28，实际按 9-18 净值成交，
-     * 说明卖出的创建时刻只是到账时刻。</p>
      */
     @Test
     @DisplayName("买入按 15 点顺延，卖出固定取交易号日")
@@ -149,6 +190,34 @@ class AlipayBillParserTest {
         assertThat(byNo.get("2026102300000000000023").getConfirmDate()).isEqualTo(friday);
         assertThat(byNo.get("2026102300000000000024").getConfirmDate()).isEqualTo(friday);
         assertThat(byNo.get("2026102300000000000025").getConfirmDate()).isEqualTo(monday);
+    }
+
+    /**
+     * 创建时间晚于修改时间时，创建时间填的是确认时刻，下单日改用交易号日
+     *
+     * <p>依据真实数据：交易号 20260806… 的行创建时间写成 2026-08-10 12:04，
+     * 修改时间却是 2026-08-07 12:05，App 记录详情显示申请时间 2026-08-06 14:59。</p>
+     */
+    @Test
+    @DisplayName("创建时间不可信时改用交易号日")
+    void untrustedCreatedTimeFallsBackToTradeNo() {
+        AlipayBillParser billParser = new AlipayBillParser();
+        String body = tradeRow("2026080600000000000201", "2026/8/10 12:04", "2026/8/7 12:05",
+                "蚂蚁财富-某基金-「转换至」-另一只基金-转入成功", "292.76");
+        List<AlipayFundOrder> orders = classifier
+                .classify(billParser.parse(bytesOf(HEAD + HEADER + body)));
+
+        AlipayFundOrder convert = orders.stream()
+                .filter(order -> order.getAction() == AlipayAction.CONVERT)
+                .findFirst()
+                .orElseThrow();
+        // 下单日取交易号前缀 8-06，而不是创建时间的 8-10
+        assertThat(convert.getOrderDate()).isEqualTo(LocalDate.of(2026, 8, 6));
+        // 下单时刻不可信，按当日处理，不能因创建时间 12:04 之类瞎推
+        assertThat(convert.getOrderTime()).isNull();
+        assertThat(convert.getConfirmDate()).isEqualTo(LocalDate.of(2026, 8, 6));
+        // 转入侧仍是 T+1
+        assertThat(convert.getTransferInDate()).isEqualTo(LocalDate.of(2026, 8, 7));
     }
 
     /**
@@ -179,7 +248,7 @@ class AlipayBillParserTest {
     }
 
     /**
-     * 拼一行官方格式的记录，列序与表头一一对应
+     * 拼一行官方格式的记录，创建时间与修改时间相同
      *
      * @param tradeNo 交易号，须为十位以上纯数字
      * @param time    交易创建时间
@@ -188,7 +257,22 @@ class AlipayBillParserTest {
      * @return 原始行
      */
     private String row(String tradeNo, String time, String product, String amount) {
-        return tradeNo + "\t\t" + time + "\t\t" + time
+        return tradeRow(tradeNo, time, time, product, amount);
+    }
+
+    /**
+     * 拼一行官方格式的记录，创建时间与修改时间分开给
+     *
+     * @param tradeNo  交易号
+     * @param created  交易创建时间
+     * @param modified 最近修改时间
+     * @param product  商品名称
+     * @param amount   金额
+     * @return 原始行
+     */
+    private String tradeRow(String tradeNo, String created, String modified, String product,
+                            String amount) {
+        return tradeNo + "\t\t" + created + "\t\t" + modified
                 + "\t支付宝网站\t即时到账交易\t蚂蚁财富-蚂蚁（杭州）基金销售有限公司\t" + product
                 + "\t" + amount + "\t不计收支\t交易成功\t0\t0\t\t已支出";
     }

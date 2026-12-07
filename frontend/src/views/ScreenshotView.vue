@@ -136,6 +136,14 @@
                   <span>只看可导入</span>
                 </label>
                 <label class="app-check">
+                  <input v-model="onlyAutoConfirmed" type="checkbox" />
+                  <span>只看免确认（{{ autoConfirmedCount }} 条）</span>
+                </label>
+                <label class="app-check">
+                  <input v-model="onlyNeedsIdentity" type="checkbox" />
+                  <span>只看待确认身份（{{ needsIdentityCount }} 条）</span>
+                </label>
+                <label class="app-check">
                   <input v-model="hideImported" type="checkbox" />
                   <span>隐藏已导入（{{ importedCount }} 条）</span>
                 </label>
@@ -166,17 +174,57 @@
                       <b class="app-order__name">{{ row.fundName || '（未识别）' }}</b>
                       <span class="app-order__action">{{ row.actionLabel }}</span>
                       <span class="app-order__amount">{{ row.amount }} 元</span>
+                      <span v-if="row.autoConfirmed" class="app-order__status">免确认</span>
                       <span class="app-order__status">{{ row.status }}</span>
                     </div>
                     <div class="app-order__meta">
-                      <span>下单 {{ row.orderTime ?? '—' }}</span>
-                      <span>确认日 {{ row.confirmDate ?? '—' }}</span>
+                      <span>下单 {{ row.orderDate ?? row.orderTime ?? '—' }}</span>
+                      <span v-if="row.action === 'CONVERT'"
+                        >转出净值日 {{ row.transferOutDate ?? '—' }}</span
+                      >
+                      <span v-if="row.action === 'CONVERT'"
+                        >转入净值日 {{ row.transferInDate ?? '—' }}</span
+                      >
+                      <span v-else>确认日 {{ row.confirmDate ?? '—' }}</span>
                       <span v-if="row.fundCode">代码 {{ row.fundCode }}</span>
                       <span v-if="row.tradeNo" class="app-order__trade"
                         >交易号 {{ row.tradeNo }}</span
                       >
                     </div>
                     <p v-if="row.reason" class="app-order__reason">{{ row.reason }}</p>
+                    <!-- 账目风险：卖出金额大于买入、分红再投没记账，这两类必须在导入前处理 -->
+                    <p
+                      v-if="ledgerWarningOf(row)"
+                      class="app-order__reason app-order__reason--warn"
+                    >
+                      {{ ledgerWarningOf(row) }}
+                    </p>
+
+                    <!-- 识别结果：直接告诉使用者「系统认为这是哪一只」，由他自己决定对不对 -->
+                    <div v-if="row.varietyName || row.fundCode" class="app-order__pick">
+                      <span>识别为</span>
+                      <b>{{ row.varietyName ?? '（未命名）' }}</b>
+                      <span v-if="row.varietyType">· {{ row.varietyType }}</span>
+                      <span v-if="row.fundCode">· {{ row.fundCode }}</span>
+                      <span v-if="row.identityConfirmed" class="app-order__reason">已确认</span>
+                      <span v-else class="app-order__reason app-order__reason--warn"
+                        >未确认身份</span
+                      >
+                    </div>
+
+                    <!-- 账单没有手续费列，转换有赎回费时必须手填，否则反推的转出份额会偏小 -->
+                    <div v-if="row.action === 'CONVERT'" class="app-order__pick">
+                      <span>赎回费（元）</span>
+                      <input
+                        class="app-date"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        :value="feeOf(row)"
+                        @input="onFeeChange(row, ($event.target as HTMLInputElement).value)"
+                      />
+                      <span class="app-order__reason">转出按 {{ transferOutOf(row) }} 元记账</span>
+                    </div>
 
                     <!-- 多候选：让使用者自己选，不替猜 A/C 类 -->
                     <div v-if="(row.candidates?.length ?? 0) > 1" class="app-order__pick">
@@ -198,20 +246,43 @@
                       </select>
                     </div>
 
-                    <!-- 未注册：选中候选后可就地确认身份，不必跳去持仓页 -->
-                    <div
-                      v-if="row.fundCode && !candidateOf(row)?.registered"
-                      class="app-order__pick"
-                    >
-                      <span>该基金未注册</span>
-                      <AppButton
-                        size="sm"
-                        :disabled="registering.has(row.seq ?? -1)"
-                        @click="register(row)"
+                    <!-- 身份确认已独立成一栏，这里只提示去哪里处理，不再放按钮 -->
+                    <!-- 身份确认入口在下面的「身份待确认」栏，这里只提示 -->
+                    <div v-if="row.needsIdentity" class="app-order__pick">
+                      <span class="app-order__reason">
+                        该基金的身份还没确认，请到下面的「身份待确认」栏统一确认
+                      </span>
+                    </div>
+
+                    <!-- 完全没匹配上时，就地手填代码；查到后仍需在本行点确认 -->
+                    <div v-if="!row.fundCode" class="app-order__pick">
+                      <template v-if="codeEntrySeq === rowKeyOf(row)">
+                        <span>手填代码</span>
+                        <input
+                          v-model="codeEntry"
+                          class="app-date"
+                          placeholder="6 位代码"
+                          maxlength="6"
+                          @keyup.enter="resolveCode(row)"
+                        />
+                        <AppButton
+                          size="sm"
+                          :disabled="resolving.has(rowKeyOf(row))"
+                          @click="resolveCode(row)"
+                        >
+                          {{ resolving.has(rowKeyOf(row)) ? '查询中…' : '查询' }}
+                        </AppButton>
+                        <AppButton size="sm" @click="cancelCodeEntry">取消</AppButton>
+                      </template>
+                      <template v-else>
+                        <AppButton size="sm" @click="startCodeEntry(row)">手填代码</AppButton>
+                      </template>
+                      <span
+                        v-if="codeEntrySeq === rowKeyOf(row) && codeHint"
+                        class="app-order__reason"
                       >
-                        {{ registering.has(row.seq ?? -1) ? '确认中…' : '确认身份' }}
-                      </AppButton>
-                      <span class="app-order__reason">确认后即可勾选导入</span>
+                        {{ codeHint }}
+                      </span>
                     </div>
 
                     <!-- 转换拆成两行：这行管转出的卖出，转入侧由 #IN 那行管，避免买两遍 -->
@@ -235,7 +306,140 @@
                 >
                   {{ submitting ? '提交中…' : `确认导入 ${selectedSeqs.length} 条` }}
                 </AppButton>
+                <AppButton size="lg" :disabled="pullingNav" @click="pullSelectedNetWorth">
+                  {{ pullingNav ? '补拉中…' : '补拉所选基金的净值' }}
+                </AppButton>
                 <span v-if="submitNote" class="app-order__reason">{{ submitNote }}</span>
+              </div>
+            </AppGroup>
+
+            <!-- 身份确认独立成栏：按基金聚合去重，同一只基金多笔交易只出现一次 -->
+            <AppGroup
+              v-if="pendingIdentities.length"
+              title="身份待确认"
+              code="IDENTITY"
+              :meta="`${pendingIdentities.length} 只基金需要确认身份`"
+            >
+              <template #icon>
+                <span v-html="ICONS.idcard" />
+              </template>
+
+              <div class="app-order__reason">
+                这些基金在账单里出现了，但还没确认过身份。这里按基金聚合，同一只只列一次；
+                确认后回到上面的「待确认」即可勾选导入。
+              </div>
+
+              <div class="app-orders">
+                <div v-for="item in pendingIdentities" :key="item.key" class="app-order">
+                  <div class="app-order__main">
+                    <div class="app-order__top">
+                      <b class="app-order__name">{{ item.billName }}</b>
+                      <span class="app-order__action">{{ item.count }} 笔</span>
+                      <span class="app-order__amount">{{ item.amount }} 元</span>
+                    </div>
+                    <div class="app-order__meta">
+                      <span v-if="item.fundCode"
+                        >识别为 {{ item.varietyName }} · {{ item.fundCode }}</span
+                      >
+                      <span v-else>账单上没写代码，需要从下面候选里选一只</span>
+                      <span v-if="item.varietyType">{{ item.varietyType }}</span>
+                      <span>最早 {{ item.firstDate ?? '—' }}</span>
+                    </div>
+
+                    <!-- 候选代码必须列出来，只给名字没法判断对不对 -->
+                    <div v-if="item.candidates.length" class="app-order__pick">
+                      <span>选择代码</span>
+                      <select
+                        class="app-select"
+                        :value="item.fundCode ?? ''"
+                        @change="pickIdentityCode(item, ($event.target as HTMLSelectElement).value)"
+                      >
+                        <option value="">请选择</option>
+                        <option
+                          v-for="candidate in item.candidates"
+                          :key="candidate.fundCode"
+                          :value="candidate.fundCode"
+                        >
+                          {{ candidate.fundCode }} · {{ candidate.fundName }}
+                          {{ candidate.registered ? '· 已注册' : '' }}
+                        </option>
+                      </select>
+                    </div>
+
+                    <!-- 手填代码：查询与确认分成两步，先看清查到了什么再确认 -->
+                    <div class="app-order__pick">
+                      <template v-if="codeEntrySeq === item.key">
+                        <span>手填代码</span>
+                        <input
+                          v-model="codeEntry"
+                          class="app-date"
+                          placeholder="6 位代码"
+                          maxlength="6"
+                          @keyup.enter="resolvePendingIdentity(item)"
+                        />
+                        <AppButton
+                          size="sm"
+                          :disabled="resolving.has(item.key)"
+                          @click="resolvePendingIdentity(item)"
+                        >
+                          {{ resolving.has(item.key) ? '查询中…' : '查询' }}
+                        </AppButton>
+                        <AppButton size="sm" @click="cancelCodeEntry">取消</AppButton>
+                      </template>
+                      <template v-else-if="item.resolvedHint">
+                        <!-- 查到了：先把查到的名称摆出来，再让人点确认 -->
+                        <span class="app-order__reason">
+                          查到 {{ item.varietyName }} ·
+                          {{ item.fundCode }}，确认无误请点「确认身份」
+                        </span>
+                        <AppButton
+                          variant="primary"
+                          size="sm"
+                          :disabled="registering.has(item.key)"
+                          @click="confirmPendingIdentity(item)"
+                        >
+                          {{ registering.has(item.key) ? '确认中…' : '确认身份' }}
+                        </AppButton>
+                        <AppButton size="sm" @click="startCodeEntryForPending(item)"
+                          >重新查</AppButton
+                        >
+                      </template>
+                      <template v-else>
+                        <AppButton
+                          variant="primary"
+                          size="sm"
+                          :disabled="registering.has(item.key) || !item.fundCode"
+                          @click="confirmPendingIdentity(item)"
+                        >
+                          {{ registering.has(item.key) ? '确认中…' : '确认身份' }}
+                        </AppButton>
+                        <AppButton size="sm" @click="startCodeEntryForPending(item)"
+                          >代码不对，手填</AppButton
+                        >
+                      </template>
+                      <span v-if="codeEntrySeq === item.key && codeHint" class="app-order__reason">
+                        {{ codeHint }}
+                      </span>
+                      <span
+                        v-else-if="!item.fundCode && !item.resolvedHint"
+                        class="app-order__reason"
+                        >先选一个代码或手填，才能确认</span
+                      >
+                    </div>
+
+                    <!-- 已确认但仍缺净值时，就地补拉，不必去持仓页绕一圈 -->
+                    <div v-if="item.fundCode" class="app-order__pick">
+                      <AppButton
+                        size="sm"
+                        :disabled="resolving.has(`nav-${item.key}`)"
+                        @click="pullNetWorth(item)"
+                      >
+                        {{ resolving.has(`nav-${item.key}`) ? '补拉中…' : '补拉净值' }}
+                      </AppButton>
+                      <span class="app-order__reason">导入报「缺净值」时点它</span>
+                    </div>
+                  </div>
+                </div>
               </div>
             </AppGroup>
 
@@ -441,8 +645,12 @@ import {
   upload as uploadShot,
 } from '@/api/screenshotController'
 import { preview as previewBill } from '@/api/alipayImportController'
-import { confirm as confirmCandidate } from '@/api/fundController'
-import { buy as buyHolding, sell as sellHolding } from '@/api/holdingController'
+import {
+  confirm as confirmCandidate,
+  refreshNetWorth,
+  resolve as resolveFundCode,
+} from '@/api/fundController'
+import { buy as buyHolding, importBatch } from '@/api/holdingController'
 import { list as listVariety } from '@/api/varietyController'
 import { CONTEXT_PATH } from '@/request'
 import { shortTime } from '@/utils/format'
@@ -460,6 +668,8 @@ const ICONS: Record<string, string> = {
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>',
   reinvest:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/><path d="M12 8v4.5l3 1.8"/></svg>',
+  idcard:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><circle cx="8" cy="11" r="2.1"/><path d="M4.8 16c.6-1.4 1.8-2.1 3.2-2.1s2.6.7 3.2 2.1"/><path d="M14.5 10h4M14.5 13.5h4"/></svg>',
 }
 
 /** 后端允许的扩展名，与 ScreenshotServiceImpl 保持一致 */
@@ -492,7 +702,32 @@ const orders = ref<API.AlipayImportRow[]>([])
 const selectedSeqs = ref<number[]>([])
 
 /** 正在确认身份的行的序号 */
-const registering = ref(new Set<number>())
+const registering = ref(new Set<string>())
+
+/** 正在做代码反查的行序号 */
+const resolving = ref(new Set<string>())
+
+/** 正在补拉净值 */
+const pullingNav = ref(false)
+
+/** 当前展开手填代码的标识，行内用 seq、身份栏用聚合键 */
+const codeEntrySeq = ref<string | number | null>(null)
+
+/**
+ * 取某行的操作键，确认中/查询中/hand 输入框都用它对齐
+ *
+ * @param row 待确认行
+ * @returns 键
+ */
+function rowKeyOf(row: API.AlipayImportRow): string {
+  return String(row.seq ?? row.tradeNo ?? row.fundName ?? '')
+}
+
+/** 手填代码输入框的内容 */
+const codeEntry = ref('')
+
+/** 手填代码的提示语，查不到时给出可读原因 */
+const codeHint = ref('')
 
 /** 红利再投补录表单 */
 const reinvestForm = reactive({ varietyKey: '', shares: '', date: '' })
@@ -507,16 +742,95 @@ const varietyOptions = computed(() =>
   ),
 )
 
-/** 筛选条件：基金名、动作、只看可导入、隐藏已导入 */
+/** 筛选条件：基金名、动作、只看可导入、只看免确认、隐藏已导入 */
 const filterFund = ref('')
 const filterAction = ref('')
 const onlyImportable = ref(false)
+
+/** 只看免确认：名称唯一命中且金额整除净值，这批不用逐条看 */
+const onlyAutoConfirmed = ref(false)
+
+/** 只看待确认身份：这批必须先确认身份才能导入 */
+const onlyNeedsIdentity = ref(false)
 
 /** 上次已导入过的行默认藏起来，避免以为要重导一遍 */
 const hideImported = ref(true)
 
 /** 已导入条数，供开关回显 */
 const importedCount = computed(() => orders.value.filter((row) => row.status === '已导入').length)
+
+/** 免确认条数，供开关回显 */
+const autoConfirmedCount = computed(
+  () => orders.value.filter((row) => row.autoConfirmed && row.status !== '已导入').length,
+)
+
+/** 待确认身份条数，供开关回显 */
+const needsIdentityCount = computed(
+  () => orders.value.filter((row) => row.needsIdentity && row.status !== '已导入').length,
+)
+
+/** 身份待确认栏里的一只基金，由多笔交易聚合而来 */
+interface PendingIdentity {
+  /** 聚合键，同一只基金的多笔共用 */
+  key: string
+  /** 账单里的原始名称，名称始终以账单为准 */
+  billName: string
+  /** 库内识别到的名称，仅供核对 */
+  varietyName?: string
+  varietyType?: string
+  fundCode?: string
+  /** 涉及笔数 */
+  count: number
+  /** 涉及金额合计 */
+  amount: number
+  /** 最早一笔的下单日 */
+  firstDate?: string
+  /** 候选代码列表，没有唯一代码时让人自己选 */
+  candidates: API.Candidate[]
+  /** 其中第一笔的交易号，手填代码时用作回显 */
+  sampleTradeNo?: string
+  /** 手填代码查到后的提示语，供确认前再核对一眼 */
+  resolvedHint?: string
+}
+
+/** 按基金聚合的待确认身份，同一只基金只出现一次 */
+const pendingIdentities = computed<PendingIdentity[]>(() => {
+  const map = new Map<string, PendingIdentity>()
+  for (const row of orders.value) {
+    if (!row.needsIdentity || row.status === '已导入') {
+      continue
+    }
+    // 优先按已识别到的代码聚合，没有代码时退回账单名
+    const key = row.fundCode ?? row.fundName ?? `seq-${row.seq}`
+    const existing = map.get(key)
+    const amount = Number(row.amount ?? 0)
+    if (existing) {
+      existing.count += 1
+      existing.amount = Math.round((existing.amount + amount) * 100) / 100
+      if (row.orderDate && (!existing.firstDate || row.orderDate < existing.firstDate)) {
+        existing.firstDate = row.orderDate
+      }
+      // 候选取并集里最全的一份
+      if ((row.candidates?.length ?? 0) > existing.candidates.length) {
+        existing.candidates = row.candidates ?? []
+      }
+      continue
+    }
+    map.set(key, {
+      key,
+      billName: row.fundName ?? '（未知基金）',
+      varietyName: row.varietyName,
+      varietyType: row.varietyType,
+      fundCode: row.fundCode,
+      count: 1,
+      amount,
+      firstDate: row.orderDate,
+      candidates: row.candidates ?? [],
+      sampleTradeNo: row.tradeNo,
+    })
+  }
+  return [...map.values()].sort((left, right) => right.count - left.count)
+})
 
 /** 可选的基金名，去重后按名称排序 */
 const fundNames = computed(() =>
@@ -545,6 +859,12 @@ const filteredOrders = computed(() =>
       return false
     }
     if (filterAction.value && row.action !== filterAction.value) {
+      return false
+    }
+    if (onlyAutoConfirmed.value && !row.autoConfirmed) {
+      return false
+    }
+    if (onlyNeedsIdentity.value && !row.needsIdentity) {
       return false
     }
     return !(onlyImportable.value && !row.selectable)
@@ -779,16 +1099,6 @@ function clearFilter(): void {
 }
 
 /**
- * 取该行当前选中的候选
- *
- * @param row 待确认行
- * @returns 候选，未选返回 undefined
- */
-function candidateOf(row: API.AlipayImportRow): API.Candidate | undefined {
-  return (row.candidates ?? []).find((item) => item.fundCode === row.fundCode)
-}
-
-/**
  * 取转换行退回余额宝的找零
  *
  * @param row 待确认行
@@ -809,41 +1119,39 @@ function transferOutOf(row: API.AlipayImportRow): number {
 }
 
 /**
- * 就地确认身份：把候选的基金注册成一个品种，成功后该行即可勾选
+ * 取转换行的手续费，账单没有这一列，只有人工补填后才有值
  *
  * @param row 待确认行
+ * @returns 手续费，未填为 0
+ */
+function feeOf(row: API.AlipayImportRow): number {
+  return Number(row.feeAmount ?? 0)
+}
+
+/**
+ * 取后端给的账目风险提示，无风险时为空串
+ *
+ * @param row 待确认行
+ * @returns 提示文案
+ */
+function ledgerWarningOf(row: API.AlipayImportRow): string {
+  return row.ledgerWarning ?? ''
+}
+
+/**
+ * 就地改转换行的手续费，并同步重算转出所得，避免份额反推偏小
+ *
+ * @param row 待确认行
+ * @param value 手续费，元
  * @returns 无
  */
-async function register(row: API.AlipayImportRow): Promise<void> {
-  const code = row.fundCode
-  const seq = row.seq
-  if (!code || seq == null) {
+function onFeeChange(row: API.AlipayImportRow, value: string | number): void {
+  const fee = Number(value)
+  if (!Number.isFinite(fee) || fee < 0) {
     return
   }
-  registering.value = new Set([...registering.value, seq])
-  try {
-    // 类型留空由后端按已注册记录、场内身份、号段与名称判定
-    const result = await confirmCandidate({ code })
-    const variety = result.data
-    const candidate = candidateOf(row)
-    if (candidate) {
-      candidate.registered = true
-      candidate.varietyKey = variety?.varietyKey
-    }
-    row.varietyKey = variety?.varietyKey
-    row.fundName = variety?.varietyName ?? row.fundName
-    row.status = '可导入'
-    row.reason = '已确认身份，可以导入'
-    row.selectable = true
-    selectedSeqs.value = [...selectedSeqs.value, seq]
-    ElMessage.success(`已注册 ${variety?.varietyName ?? code}`)
-  } catch (error) {
-    submitNote.value = `确认身份失败：${messageOf(error)}`
-  } finally {
-    const next = new Set(registering.value)
-    next.delete(seq)
-    registering.value = next
-  }
+  row.feeAmount = fee
+  row.transferOutAmount = Number(row.amount ?? 0) + Number(row.refundAmount ?? 0) + fee
 }
 
 /**
@@ -902,6 +1210,84 @@ function clearSelection(): void {
 }
 
 /**
+ * 给勾选行涉及的每只基金补拉净值，导入报缺净值后一键解决
+ *
+ * @returns 无
+ */
+async function pullSelectedNetWorth(): Promise<void> {
+  const picked = orders.value.filter(
+    (row) => row.seq != null && selectedSeqs.value.includes(row.seq),
+  )
+  const codes = [
+    ...new Set(picked.map((row) => row.fundCode).filter((code): code is string => !!code)),
+  ]
+  if (!codes.length) {
+    submitNote.value = '勾选的行都还没有代码，先确认身份再来补拉'
+    return
+  }
+  pullingNav.value = true
+  submitNote.value = ''
+  let total = 0
+  const failed: string[] = []
+  for (const code of codes) {
+    try {
+      const result = await refreshNetWorth({ fundCode: code })
+      const added = result.data ?? 0
+      if (added < 0) {
+        failed.push(code)
+      } else {
+        total += added
+      }
+    } catch (error) {
+      failed.push(`${code}（${messageOf(error)}）`)
+    }
+  }
+  pullingNav.value = false
+  submitNote.value = failed.length
+    ? `补拉完成，新增 ${total} 条；失败 ${failed.join('、')}`
+    : `补拉完成，共新增 ${total} 条净值`
+  // 补到了就提醒可以重试
+  if (total > 0) {
+    ElMessage.success(`已补入 ${total} 条净值，可以重新导入`)
+  }
+}
+
+/**
+ * 给某只已选定的基金补拉净值，缺净值导致导入失败时用它就地解决
+ *
+ * @param item 待确认身份项
+ * @returns 无
+ */
+async function pullNetWorth(item: PendingIdentity): Promise<void> {
+  const code = item.fundCode
+  if (!code) {
+    codeHint.value = '还没有代码，请先选定或手填代码'
+    return
+  }
+  const key = `nav-${item.key}`
+  resolving.value = new Set([...resolving.value, key])
+  codeHint.value = ''
+  try {
+    const result = await refreshNetWorth({ fundCode: code, fundName: item.billName })
+    const added = result.data ?? 0
+    if (added < 0) {
+      codeHint.value = `补拉 ${code} 的净值失败，请稍后再试或到持仓页手动补录`
+      return
+    }
+    codeHint.value =
+      added > 0
+        ? `已为 ${code} 补入 ${added} 条净值，可以重新导入`
+        : `${code} 的净值已是最新，没有新增`
+  } catch (error) {
+    codeHint.value = `补拉净值失败：${messageOf(error)}`
+  } finally {
+    const next = new Set(resolving.value)
+    next.delete(key)
+    resolving.value = next
+  }
+}
+
+/**
  * 多候选行选定一只基金，选定后该行才可勾选
  *
  * @param row       待确认行
@@ -920,116 +1306,329 @@ function pickCandidate(row: API.AlipayImportRow, fundCode: string): void {
 }
 
 /**
- * 提交勾选的行，按确认日从早到晚、同日先买后卖
+ * 提交勾选的行，一次请求，服务端按基金分组各走一个事务，某只基金不合只跳过它自己
  *
  * @returns 无
  */
 async function onSubmit(): Promise<void> {
-  const picked = orderedForSubmit(
-    orders.value.filter((row) => row.seq != null && selectedSeqs.value.includes(row.seq)),
+  const picked = orders.value.filter(
+    (row) => row.seq != null && selectedSeqs.value.includes(row.seq),
   )
   if (!picked.length) {
     return
   }
   submitting.value = true
   submitNote.value = ''
-  const failed: string[] = []
-  const doneSeqs = new Set<number>()
-  for (const row of picked) {
-    try {
-      await submitRow(row)
-      if (row.seq != null) {
-        doneSeqs.add(row.seq)
-      }
-    } catch (error) {
-      // 逐条提交，一条失败不该让整批停下，最后统一报出失败的行
-      failed.push(`${row.fundName ?? row.tradeNo ?? '未知行'}：${messageOf(error)}`)
-    }
+  // 先本地拦一次：未确认身份的行不能提交，直接列出是哪几只
+  const blocked = picked.filter((row) => row.needsIdentity)
+  if (blocked.length) {
+    submitting.value = false
+    const names = [...new Set(blocked.map((row) => row.varietyName ?? row.fundName ?? '未知'))]
+    submitNote.value = `有 ${blocked.length} 行还没确认身份，请先确认再导入：${names.join('、')}`
+    onlyNeedsIdentity.value = true
+    return
   }
-  submitting.value = false
-  // 成功的行从待确认里移走，失败的原样留着让人改
-  orders.value = orders.value.filter((row) => row.seq == null || !doneSeqs.has(row.seq))
-  selectedSeqs.value = selectedSeqs.value.filter((seq) => !doneSeqs.has(seq))
-  if (failed.length) {
-    submitNote.value = `成功 ${doneSeqs.size} 条，失败 ${failed.length} 条：${failed.join('；')}`
-  } else {
-    ElMessage.success(`已导入 ${doneSeqs.size} 条`)
+  try {
+    const result = await importBatch({ rows: picked.map(toImportRow) })
+    const vo = result.data
+    // 只有写入成功的行才从待确认里移走；被跳过的基金原样留着等处理
+    const failedSeqs = new Set(
+      (vo?.rows ?? []).filter((item) => item.success === false).map((item) => item.seq ?? -1),
+    )
+    const resolvedSeqs = new Set(
+      picked.map((row) => row.seq ?? -1).filter((seq) => !failedSeqs.has(seq)),
+    )
+    if (!resolvedSeqs.size) {
+      const firstBad = (vo?.rows ?? []).find((item) => item.success === false)
+      submitNote.value = vo?.note
+        ? `${vo.note}${firstBad?.message ? `；首个原因：${firstBad.message}` : ''}`
+        : importFailHint('全部行都未写入')
+      return
+    }
+    orders.value = orders.value.filter((row) => row.seq == null || !resolvedSeqs.has(row.seq))
+    selectedSeqs.value = selectedSeqs.value.filter((seq) => !resolvedSeqs.has(seq))
+    ElMessage.success(`已导入 ${vo?.importedCount ?? resolvedSeqs.size} 条`)
+    if (failedSeqs.size) {
+      const skipped = [
+        ...new Set(
+          (vo?.rows ?? [])
+            .filter((item) => item.success === false)
+            .map((item) => item.varietyName ?? '某只基金'),
+        ),
+      ]
+      submitNote.value = `以下基金因数据不合被跳过，其余已写入：${skipped.join('、')}`
+    }
+  } catch (error) {
+    submitNote.value = importFailHint(messageOf(error))
+  } finally {
+    submitting.value = false
   }
 }
 
 /**
- * 提交顺序：先按确认日升序，同一天内买入与转换在前、卖出在后
+ * 把导入失败原因翻成下一步该做什么，缺净值这类有明确解法
  *
- * <p>卖出要按 FIFO 扣已有批次，若先提交卖出，清仓基金的卖出会因为「当日尚无已建仓的批次」被拒。</p>
- *
- * @param rows 勾选的行
- * @returns 排序后的行
+ * @param raw 原始错误文本
+ * @returns 带操作建议的提示
  */
-function orderedForSubmit(rows: API.AlipayImportRow[]): API.AlipayImportRow[] {
-  const rank = (action?: string): number => {
-    // 转入侧必须先于卖出落地，否则同日卖出会因「无已建仓批次」被拒
-    if (action === 'BUY' || action === 'CONVERT' || action === 'CONVERT_IN') {
-      return 0
-    }
-    if (action === 'SELL') {
-      return 1
-    }
-    return 2
+function importFailHint(raw: string): string {
+  if (raw.includes('净值')) {
+    return `${raw}。解决办法：打开一次「持仓」总览页让它拉净值，或到持仓页手动补录这一笔`
   }
-  return [...rows].sort((left, right) => {
-    const leftDate = left.confirmDate ?? ''
-    const rightDate = right.confirmDate ?? ''
-    if (leftDate !== rightDate) {
-      return leftDate.localeCompare(rightDate)
-    }
-    return rank(left.action) - rank(right.action)
-  })
+  return `导入失败：${raw}`
 }
 
 /**
- * 提交单行：买入走金额折算，卖出走金额反算，转换需两边份额
+ * 把待确认行转成批量导入的一行
+ *
+ * @param row 待确认行
+ * @returns 导入行
+ */
+function toImportRow(row: API.AlipayImportRow): API.HoldingImportRow {
+  const isConvertOut = row.action === 'CONVERT'
+  // 转入侧取自己的净值日，与转出侧不是同一天
+  const isConvertIn = row.action === 'CONVERT_IN'
+  const tradeDate = isConvertIn
+    ? (row.transferInDate ?? row.confirmDate ?? undefined)
+    : (row.transferOutDate ?? row.confirmDate ?? undefined)
+  return {
+    seq: row.seq,
+    varietyKey: row.varietyKey,
+    action: row.action,
+    // 转换转出侧按「转出所得」记账，转入侧与买卖按账单金额
+    amount: row.amount ?? undefined,
+    transferOutAmount: isConvertOut ? transferOutOf(row) : undefined,
+    feeAmount: isConvertOut ? feeOf(row) : undefined,
+    tradeDate,
+    tradeNo: row.tradeNo ?? undefined,
+    note: isConvertOut ? `转换转出至「${row.targetFundName ?? '转入基金'}」` : undefined,
+  }
+}
+
+/**
+ * 在身份栏里选定候选代码，把该基金名下所有行都改成这个代码
+ *
+ * @param item 待确认身份项
+ * @param code 6 位代码
+ * @returns 无
+ */
+function pickIdentityCode(item: PendingIdentity, code: string): void {
+  if (!code) {
+    return
+  }
+  const candidate = item.candidates.find((entry) => entry.fundCode === code)
+  item.fundCode = code
+  item.varietyName = candidate?.fundName ?? item.varietyName
+  // 同步到每一行，否则确认时按旧代码去注册，等于白选
+  for (const row of orders.value) {
+    if (!row.needsIdentity || row.status === '已导入') {
+      continue
+    }
+    // 按账单名同步，选了代码后 fundCode 已经变了，不能再用它匹配
+    if (row.fundName !== item.billName) {
+      continue
+    }
+    row.fundCode = code
+    row.varietyName = candidate?.fundName ?? row.varietyName
+    row.varietyKey = candidate?.varietyKey ?? row.varietyKey
+    row.identityConfirmed = candidate?.registered === true
+    row.status = candidate?.registered ? '可导入' : '待注册'
+    row.selectable = false
+    row.reason = candidate?.registered
+      ? `已选定代码 ${code}，点「确认身份」后可导入`
+      : `已选定代码 ${code}，点「确认身份」注册后即可导入`
+  }
+}
+
+/**
+ * 确认整只基金的身份，一次把该基金下所有待确认的行都放开
+ *
+ * @param item 待确认身份项
+ * @returns 无
+ */
+async function confirmPendingIdentity(item: PendingIdentity): Promise<void> {
+  await confirmOne(item, item.fundCode)
+}
+
+/**
+ * 手填代码后只做查询，把查到的名称与代码回填出来让人核对
+ *
+ * <p>查询与确认必须分成两步：合成一步等于没看清就确认了，
+ * 而代码输错时恰好会记到另一只基金上。</p>
+ *
+ * @param item 待确认身份项
+ * @returns 无
+ */
+async function resolvePendingIdentity(item: PendingIdentity): Promise<void> {
+  const code = codeEntry.value.trim()
+  if (!/^\d{6}$/.test(code)) {
+    codeHint.value = '代码必须是 6 位数字'
+    return
+  }
+  resolving.value = new Set([...resolving.value, item.key])
+  codeHint.value = ''
+  try {
+    const result = await resolveFundCode({ fundCode: code, fundName: item.billName })
+    const vo = result.data
+    if (!vo?.found) {
+      // 查不到就先跳过这一个，不猜；把查询结果清空，避免误确认旧值
+      item.fundCode = undefined
+      item.varietyName = undefined
+      item.resolvedHint = undefined
+      codeHint.value = vo?.note ?? `基金全集里没有 ${code}`
+      return
+    }
+    // 只回填，不注册、不放开任何行，等使用者点「确认身份」
+    item.fundCode = vo.fundCode ?? code
+    item.varietyName = vo.fundName ?? item.varietyName
+    item.varietyType = vo.fundType ?? item.varietyType
+    item.resolvedHint = vo.note ?? ''
+    // 收起输入框，切成「已查到，请确认」那一屏，让人看清结果再决定
+    codeEntrySeq.value = null
+    ElMessage.success(`已查到 ${vo.fundName ?? code}，请核对后确认`)
+  } catch (error) {
+    codeHint.value = `查询失败：${messageOf(error)}`
+  } finally {
+    const next = new Set(resolving.value)
+    next.delete(item.key)
+    resolving.value = next
+  }
+}
+
+/**
+ * 注册某只基金并把该基金下所有待确认的行一次性转为可导入
+ *
+ * @param item 待确认身份项
+ * @param code 6 位代码
+ * @returns 无
+ */
+async function confirmOne(item: PendingIdentity, code?: string): Promise<void> {
+  if (!code) {
+    codeHint.value = '这只基金还没有代码，请先手填代码'
+    return
+  }
+  registering.value = new Set([...registering.value, item.key])
+  codeHint.value = ''
+  try {
+    const result = await confirmCandidate({ code })
+    const variety = result.data
+    const varietyKey = variety?.varietyKey
+    let opened = 0
+    for (const row of orders.value) {
+      if (!row.needsIdentity || row.status === '已导入') {
+        continue
+      }
+      // 选了代码之后 fundCode 会变，按账单名匹配才不会漏
+      if (row.fundName !== item.billName) {
+        continue
+      }
+      row.varietyKey = varietyKey
+      row.fundCode = variety?.varietyCode ?? code
+      // 名称仍以账单为准，库内名称只放「识别为」
+      row.varietyName = variety?.varietyName ?? row.varietyName
+      row.varietyType = variety?.varietyType ?? row.varietyType
+      row.identityConfirmed = true
+      row.needsIdentity = false
+      row.status = '可导入'
+      row.reason = `已确认 ${variety?.varietyName ?? code}，可以导入`
+      row.selectable = true
+      opened++
+    }
+    ElMessage.success(`已确认 ${variety?.varietyName ?? code}，放开 ${opened} 笔`)
+    // 已确认完毕，清掉「已查到」那一屏，该基金已从身份栏消失
+    item.resolvedHint = undefined
+  } catch (error) {
+    codeHint.value = `确认身份失败：${messageOf(error)}`
+  } finally {
+    const next = new Set(registering.value)
+    next.delete(item.key)
+    registering.value = next
+  }
+}
+
+/**
+ * 打开某条待确认身份的手填代码输入
+ *
+ * @param item 待确认身份项
+ * @returns 无
+ */
+function startCodeEntryForPending(item: PendingIdentity): void {
+  codeEntrySeq.value = item.key
+  codeEntry.value = item.fundCode ?? ''
+  codeHint.value = ''
+  // 重新查时先清掉上一次的结果，否则会一直停在「已查到」那一屏
+  item.resolvedHint = undefined
+}
+
+/**
+ * 打开某一行的手填代码输入，用于完全没匹配上的行
  *
  * @param row 待确认行
  * @returns 无
  */
-async function submitRow(row: API.AlipayImportRow): Promise<void> {
-  const varietyKey = row.varietyKey
-  if (!varietyKey) {
-    throw new Error('该行还没确定基金')
-  }
-  const confirmDate = row.confirmDate ?? undefined
-  // 转换转入侧在账面上就是一笔按金额买入，与 BUY 同口径
-  if (row.action === 'BUY' || row.action === 'CONVERT_IN') {
-    await buyHolding({
-      varietyKey,
-      amount: row.amount ?? undefined,
-      openDate: confirmDate,
-      tradeNo: row.tradeNo ?? undefined,
-    })
+function startCodeEntry(row: API.AlipayImportRow): void {
+  codeEntrySeq.value = rowKeyOf(row)
+  codeEntry.value = row.fundCode ?? ''
+  codeHint.value = ''
+}
+
+/**
+ * 收起手填代码输入
+ *
+ * @returns 无
+ */
+function cancelCodeEntry(): void {
+  codeEntrySeq.value = null
+  codeEntry.value = ''
+  codeHint.value = ''
+}
+
+/**
+ * 对完全没匹配上的行按手填代码反查，只回填名称供核对，不放开
+ *
+ * <p>查询与确认分两步：代码输错时会记到另一只基金上，必须先让使用者看清查到了什么。</p>
+ *
+ * @param row 待确认行
+ * @returns 无
+ */
+async function resolveCode(row: API.AlipayImportRow): Promise<void> {
+  const code = codeEntry.value.trim()
+  if (!/^\d{6}$/.test(code)) {
+    codeHint.value = '代码必须是 6 位数字'
     return
   }
-  if (row.action === 'SELL') {
-    await sellHolding({
-      varietyKey,
-      amount: row.amount ?? undefined,
-      tradeDate: confirmDate,
-      tradeNo: row.tradeNo ?? undefined,
-    })
-    return
+  const key = rowKeyOf(row)
+  resolving.value = new Set([...resolving.value, key])
+  codeHint.value = ''
+  try {
+    const result = await resolveFundCode({ fundCode: code, fundName: row.fundName })
+    const vo = result.data
+    if (!vo?.found) {
+      // 查不到就先跳过这一笔，留给人工审核，不瞎猜
+      row.fundCode = undefined
+      row.varietyName = row.fundName
+      codeHint.value = vo?.note ?? `基金全集里没有 ${code}`
+      return
+    }
+    // 只回填，不放开，等使用者在本行点「确认身份」
+    row.fundCode = vo.fundCode ?? code
+    row.varietyName = vo.fundName ?? row.varietyName
+    row.varietyType = vo.fundType ?? row.varietyType
+    row.varietyKey = vo.varietyKey
+    row.identityConfirmed = vo.registered === true
+    row.status = '待确认'
+    row.selectable = false
+    row.reason = `已查到 ${vo.fundName ?? code}，确认无误请点「确认身份」`
+    codeHint.value = ''
+    cancelCodeEntry()
+    ElMessage.success(`已查到 ${vo.fundName ?? code}，请核对后确认`)
+  } catch (error) {
+    codeHint.value = `查询失败：${messageOf(error)}`
+  } finally {
+    const next = new Set(resolving.value)
+    next.delete(key)
+    resolving.value = next
   }
-  if (row.action === 'CONVERT') {
-    // 只做卖出：转入侧由 #IN 那行按金额买入，走 convert 会让转入基金被买两遍
-    await sellHolding({
-      varietyKey,
-      amount: transferOutOf(row),
-      tradeDate: confirmDate,
-      tradeNo: row.tradeNo ?? undefined,
-      note: `转换转出至「${row.targetFundName ?? '转入基金'}」`,
-    })
-    return
-  }
-  // 分红只留档，不需要写持仓
-  throw new Error(`${row.actionLabel ?? '该类'}行无需写入持仓`)
 }
 
 /**

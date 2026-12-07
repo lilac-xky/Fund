@@ -38,6 +38,7 @@ public class AlipayBillParser {
      */
     private static final String COL_TRADE_NO = "交易号";
     private static final String COL_CREATED = "交易创建时间";
+    private static final String COL_MODIFIED = "最近修改时间";
     private static final String COL_PAID = "付款时间";
     private static final String COL_COUNTERPARTY = "交易对方";
     private static final String COL_PRODUCT = "商品名称";
@@ -224,6 +225,7 @@ public class AlipayBillParser {
         row.setCells(new ArrayList<>(cells));
         row.setTradeNo(index.text(cells, index.tradeNo));
         row.setCreatedTime(index.time(cells, index.created));
+        row.setModifiedTime(index.time(cells, index.modified));
         row.setPaidTime(index.time(cells, index.paid));
         row.setOrderDate(orderDateOf(row.getTradeNo()));
         row.setCounterparty(index.text(cells, index.counterparty));
@@ -276,6 +278,7 @@ public class AlipayBillParser {
 
         private int tradeNo = -1;
         private int created = -1;
+        private int modified = -1;
         private int paid = -1;
         private int counterparty = -1;
         private int product = -1;
@@ -299,6 +302,8 @@ public class AlipayBillParser {
                     index.tradeNo = position;
                 } else if (name.startsWith(COL_CREATED)) {
                     index.created = position;
+                } else if (name.startsWith(COL_MODIFIED)) {
+                    index.modified = position;
                 } else if (name.startsWith(COL_PAID)) {
                     index.paid = position;
                 } else if (name.startsWith(COL_COUNTERPARTY)) {

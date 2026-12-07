@@ -6,22 +6,27 @@ import com.lilac.adapter.alipay.AlipayFundClassifier;
 import com.lilac.adapter.alipay.AlipayFundOrder;
 import com.lilac.adapter.alipay.AlipayImportRow;
 import com.lilac.adapter.alipay.FundNameMatcher;
+import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.domain.entity.FundCatalog;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
 import com.lilac.enums.AlipayAction;
+import com.lilac.enums.DividendMethod;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import com.lilac.mapper.HoldingChangeMapper;
 import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.AlipayImportService;
 import com.lilac.service.FundCatalogService;
+import com.lilac.service.FundNetWorthService;
 import com.mybatisflex.core.query.QueryWrapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -58,6 +63,11 @@ public class AlipayImportServiceImpl implements AlipayImportService {
      */
     private static final double COVERAGE_THRESHOLD = 0.85;
 
+    /**
+     * 取成交净值日时向前回看的自然日数，覆盖长假与净值公布延迟
+     */
+    private static final int NET_WORTH_LOOKBACK_DAYS = 15;
+
     @Resource
     private AlipayBillParser alipayBillParser;
 
@@ -75,6 +85,9 @@ public class AlipayImportServiceImpl implements AlipayImportService {
 
     @Resource
     private HoldingChangeMapper holdingChangeMapper;
+
+    @Resource
+    private FundNetWorthService fundNetWorthService;
 
     /**
      * 解析账单并生成待确认清单，重复的交易号与退款行在这里被消掉
@@ -105,9 +118,129 @@ public class AlipayImportServiceImpl implements AlipayImportService {
             }
             result.add(row);
         }
+        markOrphans(result);
+        markLedgerWarnings(result);
         log.info("账单 {} 解析出 {} 条记录，去重抵消后剩 {} 条待确认", fileName, rows.size(),
                 result.size());
         return result;
+    }
+
+    /**
+     * 标记账目风险：卖出金额大于买入金额、分红再投没留记录，这两类会让份额对不上
+     *
+     * <p>账单只有金额没有份额，卖出金额比买入还多只能说明中间有转账或分红再投没记进来。
+     * 这不是导入能自动修的，必须在导入前提示使用者先补那一笔。</p>
+     *
+     * @param rows 待确认行
+     */
+    private void markLedgerWarnings(List<AlipayImportRow> rows) {
+        Map<String, BigDecimal> inAmount = new LinkedHashMap<>();
+        Map<String, BigDecimal> outAmount = new LinkedHashMap<>();
+        for (AlipayImportRow row : rows) {
+            if (row.getVarietyKey() == null || row.getAmount() == null) {
+                continue;
+            }
+            if (AlipayAction.BUY.name().equals(row.getAction())
+                    || AlipayAction.CONVERT_IN.name().equals(row.getAction())) {
+                inAmount.merge(row.getVarietyKey(), row.getAmount(), BigDecimal::add);
+            }
+            if (AlipayAction.SELL.name().equals(row.getAction())
+                    || AlipayAction.CONVERT.name().equals(row.getAction())) {
+                outAmount.merge(row.getVarietyKey(), amountOutOf(row), BigDecimal::add);
+            }
+        }
+        for (AlipayImportRow row : rows) {
+            if (row.getVarietyKey() == null) {
+                continue;
+            }
+            BigDecimal in = inAmount.getOrDefault(row.getVarietyKey(), BigDecimal.ZERO);
+            BigDecimal out = outAmount.getOrDefault(row.getVarietyKey(), BigDecimal.ZERO);
+            // 卖出远大于买入时只在该基金的卖出行上提示一次
+            if (out.compareTo(in) > 0 && AlipayAction.SELL.name().equals(row.getAction())) {
+                row.setLedgerWarning("这批账单里该基金累计卖出 " + plain(out) + " 元，大于累计买入 "
+                        + plain(in) + " 元：" + "中间有转换转入或红利再投没记进来。"
+                        + "请先在持仓页补录那一笔，否则这里的卖出会因为份额不够而整只基金被跳过");
+                continue;
+            }
+            if (reinvestRisk(row)) {
+                row.setLedgerWarning("该基金是红利再投，除息日会多出份额而账单里没有这一笔。"
+                        + "若这笔卖出提示份额不足，请先按支付宝「记录详情」的份额补录分红再投");
+            }
+        }
+    }
+
+    /**
+     * 取卖出侧实际动用的金额，转换转出按转出所得计
+     *
+     * @param row 待确认行
+     * @return 金额
+     */
+    private BigDecimal amountOutOf(AlipayImportRow row) {
+        BigDecimal outgoing = row.getTransferOutAmount();
+        if (AlipayAction.CONVERT.name().equals(row.getAction()) && outgoing != null) {
+            return outgoing;
+        }
+        return row.getAmount() == null ? BigDecimal.ZERO : row.getAmount();
+    }
+
+    /**
+     * 判断该行是否落在「红利再投但账单无对应记录」的风险上
+     *
+     * @param row 待确认行
+     * @return 有风险返回 true
+     */
+    private boolean reinvestRisk(AlipayImportRow row) {
+        if (!AlipayAction.SELL.name().equals(row.getAction())
+                && !AlipayAction.CONVERT.name().equals(row.getAction())) {
+            return false;
+        }
+        Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(Variety::getVarietyKey, row.getVarietyKey()));
+        return variety != null && variety.getDividendMethod() == DividendMethod.REINVEST;
+    }
+
+    /**
+     * 标出「只有转入侧、没有转出侧」的转换，这类缺口只能人工补一笔转出
+     *
+     * <p>实测支付宝会漏掉转换的转出行（转入成功那条还在），此时转入侧单独入库会让份额虚高。</p>
+     *
+     * @param rows 待确认行
+     */
+    private void markOrphans(List<AlipayImportRow> rows) {
+        Set<String> convertTrades = new HashSet<>();
+        for (AlipayImportRow row : rows) {
+            if (AlipayAction.CONVERT.name().equals(row.getAction())) {
+                convertTrades.add(baseTradeNo(row.getTradeNo()));
+            }
+        }
+        for (AlipayImportRow row : rows) {
+            if (!AlipayAction.CONVERT_IN.name().equals(row.getAction())) {
+                continue;
+            }
+            if (convertTrades.contains(baseTradeNo(row.getTradeNo()))) {
+                continue;
+            }
+            // 转入侧通常是转换行派生出来的，走到这里说明源行本身就是「转入成功」那种写法
+            row.setOrphanTransfer(Boolean.TRUE);
+            row.setStatus("待补转出");
+            row.setSelectable(Boolean.FALSE);
+            row.setReason("账单里只有这笔转入，没有对应的转出行（支付宝侧缺失），"
+                    + "请到「记录详情」查到转出份额与转出净值日后手工补录一笔转出，否则该基金份额会虚高");
+        }
+    }
+
+    /**
+     * 去掉 #IN 后缀取回原始交易号
+     *
+     * @param tradeNo 交易号
+     * @return 原始交易号
+     */
+    private String baseTradeNo(String tradeNo) {
+        if (tradeNo == null) {
+            return "";
+        }
+        int index = tradeNo.indexOf(AlipayAction.CONVERT_IN_SUFFIX);
+        return index > 0 ? tradeNo.substring(0, index) : tradeNo;
     }
 
     /**
@@ -165,24 +298,56 @@ public class AlipayImportServiceImpl implements AlipayImportService {
         row.setTargetFundName(order.getTargetFundName());
         row.setAmount(order.getAmount());
         if (order.getAction() == AlipayAction.CONVERT) {
-            // 转出侧的真实回款是账单金额加找零，转入侧仍按账单金额买入
+            // 账单金额是「转入金额」，不是转出所得；转出侧要加回找零与赎回费
             BigDecimal refund = order.getRefundAmount();
+            BigDecimal fee = order.getFeeAmount();
             row.setRefundAmount(refund);
-            row.setTransferOutAmount(refund == null ? order.getAmount() : order.getAmount().add(refund));
+            row.setFeeAmount(fee);
+            row.setTransferInAmount(order.getAmount());
+            row.setTransferOutAmount(plus(order.getAmount(), refund, fee));
         }
+        row.setOrderDate(order.getOrderDate());
         row.setOrderTime(order.getOrderTime());
         row.setConfirmDate(order.getConfirmDate());
+        row.setTransferOutDate(order.getConfirmDate());
+        row.setTransferInDate(order.getTransferInDate());
+        row.setFormRecognized(order.getAction() != AlipayAction.UNKNOWN);
         List<AlipayImportRow.Candidate> candidates = candidatesOf(order.getFundName());
         row.setCandidates(candidates);
         fillMatch(row, candidates);
+        fillIdentity(row);
         if (order.getAction() == AlipayAction.CONVERT) {
             List<AlipayImportRow.Candidate> targets = candidatesOf(order.getTargetFundName());
             row.setTargetCandidates(targets);
         }
         row.setStatus(statusOf(row, order));
+        row.setNeedsIdentity(needsIdentityOf(row, order));
         row.setReason(reasonOf(row, order, candidates));
         row.setSelectable(selectableOf(row));
+        // 名称唯一命中且金额能整除当日净值时，免人工确认
+        Boolean auto = autoConfirmable(row);
+        row.setAutoConfirmed(auto);
+        if (Boolean.TRUE.equals(auto)) {
+            row.setReason("名称唯一命中且金额与当日净值完全吻合，可免确认：" + row.getReason());
+        }
         return row;
+    }
+
+    /**
+     * 把若干金额相加，null 当 0 处理
+     *
+     * @param base 基准金额
+     * @param rest 其余金额
+     * @return 合计
+     */
+    private BigDecimal plus(BigDecimal base, BigDecimal... rest) {
+        BigDecimal total = base == null ? BigDecimal.ZERO : base;
+        for (BigDecimal item : rest) {
+            if (item != null) {
+                total = total.add(item);
+            }
+        }
+        return total;
     }
 
     /**
@@ -212,11 +377,15 @@ public class AlipayImportServiceImpl implements AlipayImportService {
         if (!catalogHits.isEmpty()) {
             return catalogHits;
         }
-        // 都没命中时退回计数最高的几条，供人工选择而不是直接判「查不到」
+        // 都没命中时只给「不构成匹配」的参考候选，标记 similarity 为 null
+        // 这类候选永远不能被自动选中，否则会把交易静默记到另一只基金上
         List<FundCatalog> loose = fundCatalogService.searchByName(fundName, CANDIDATE_LIMIT);
         Map<String, Variety> registered = registeredVarieties();
         for (FundCatalog catalog : loose) {
-            candidates.add(toCandidate(catalog, registered.get(catalog.getFundCode())));
+            AlipayImportRow.Candidate candidate = toCandidate(catalog,
+                    registered.get(catalog.getFundCode()));
+            candidate.setSimilarity(null);
+            candidates.add(candidate);
         }
         return candidates;
     }
@@ -235,8 +404,8 @@ public class AlipayImportServiceImpl implements AlipayImportService {
                 continue;
             }
             String normalized = fundNameMatcher.normalize(variety.getVarietyName());
-            // A 类与 C 类是不同份额，名称再像也不能混
-            if (!fundNameMatcher.classCompatible(target, normalized)) {
+            // 公司前缀与份额类别都要对得上，避免「中银稳健增利」错配到「浦银稳健增利」
+            if (!fundNameMatcher.plausiblySame(target, normalized)) {
                 continue;
             }
             double score = fundNameMatcher.similarity(target, normalized);
@@ -271,11 +440,15 @@ public class AlipayImportServiceImpl implements AlipayImportService {
                 continue;
             }
             String normalized = fundNameMatcher.normalize(catalog.getFundName());
-            if (!fundNameMatcher.classCompatible(target, normalized)) {
+            if (!fundNameMatcher.plausiblySame(target, normalized)) {
                 continue;
             }
             double score = fundNameMatcher.similarity(target, normalized);
-            if (score < SIMILAR_THRESHOLD) {
+            // 账单用简称（博时黄金）对全集全称（博时黄金ETF联接C）时相似度只有 0.57，
+            // 但前缀或共同词干是可靠信号，这类也要收进候选，否则使用者看不到任何代码
+            boolean loose = fundNameMatcher.prefixOf(target, normalized)
+                    || fundNameMatcher.sharedStem(target, normalized);
+            if (!loose && score < SIMILAR_THRESHOLD) {
                 continue;
             }
             AlipayImportRow.Candidate candidate = toCandidate(catalog,
@@ -304,7 +477,10 @@ public class AlipayImportServiceImpl implements AlipayImportService {
                 continue;
             }
             String normalized = fundNameMatcher.normalize(catalog.getFundName());
-            if (fundNameMatcher.covers(target, normalized, COVERAGE_THRESHOLD)) {
+            // 前缀与共同词干都是简称对全称的可靠信号，优先放行，不受覆盖率门槛限制
+            if (fundNameMatcher.prefixOf(target, normalized)
+                    || fundNameMatcher.sharedStem(target, normalized)
+                    || fundNameMatcher.covers(target, normalized, COVERAGE_THRESHOLD)) {
                 result.add(catalog);
             }
         }
@@ -380,6 +556,53 @@ public class AlipayImportServiceImpl implements AlipayImportService {
     }
 
     /**
+     * 把已注册品种的名称与确认状态回填到行上，让人看到「识别出来的是哪一只」
+     *
+     * @param row 待确认行
+     */
+    private void fillIdentity(AlipayImportRow row) {
+        if (row.getVarietyKey() == null) {
+            row.setIdentityConfirmed(Boolean.FALSE);
+            // 没匹配上时把账单名放进「识别为」的位置，至少让人知道这一行是哪只基金
+            row.setVarietyName(row.getFundName());
+            return;
+        }
+        Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(Variety::getVarietyKey, row.getVarietyKey()));
+        if (variety == null) {
+            row.setIdentityConfirmed(Boolean.FALSE);
+            return;
+        }
+        row.setVarietyName(variety.getVarietyName());
+        row.setVarietyType(variety.getVarietyType() == null
+                ? null : variety.getVarietyType().name());
+        row.setIdentityConfirmed(Boolean.TRUE.equals(variety.getConfirmed()));
+    }
+
+    /**
+     * 判断该行是否必须由使用者先确认身份才能导入
+     *
+     * <p>两种情形要确认：一是命中了品种但该品种未确认（例如转换转入了一只从没持有过的基金）；
+     * 二是还没匹配到唯一品种（待选择、未匹配），这时要先在身份栏里选定代码。
+     * 分红与未识别形态不写持仓，不参与。</p>
+     *
+     * @param row   待确认行
+     * @param order 动作
+     * @return 需要确认返回 true
+     */
+    private Boolean needsIdentityOf(AlipayImportRow row, AlipayFundOrder order) {
+        if (order.getAction() == AlipayAction.CASH_DIVIDEND
+                || order.getAction() == AlipayAction.UNKNOWN) {
+            return Boolean.FALSE;
+        }
+        // 尚未匹配到任何基金：属于「待选择」或「查不到」，同样要在身份栏里定下来
+        if (row.getVarietyKey() == null) {
+            return Boolean.TRUE;
+        }
+        return !Boolean.TRUE.equals(row.getIdentityConfirmed());
+    }
+
+    /**
      * 命中唯一候选时把代码与品种主键填进行，多个候选留给人工
      *
      * @param row        待确认行
@@ -390,6 +613,10 @@ public class AlipayImportServiceImpl implements AlipayImportService {
             return;
         }
         AlipayImportRow.Candidate only = candidates.get(0);
+        // similarity 为 null 表示只是模糊查给的参考，不构成匹配，绝不自动填
+        if (only.getSimilarity() == null) {
+            return;
+        }
         row.setFundCode(only.getFundCode());
         row.setVarietyKey(only.getVarietyKey());
     }
@@ -412,11 +639,16 @@ public class AlipayImportServiceImpl implements AlipayImportService {
         if (row.getCandidates().isEmpty()) {
             return "未匹配";
         }
+        // 只有参考候选（相似度为 null）说明没有真正匹配上，也按未匹配处理
+        if (row.getCandidates().size() == AMBIGUOUS_THRESHOLD
+                && row.getCandidates().get(0).getSimilarity() == null) {
+            return "未匹配";
+        }
         // 只有一个候选且已注册才可直接导入，其余都要人确认
         if (row.getCandidates().size() > AMBIGUOUS_THRESHOLD) {
             return "待选择";
         }
-        // 转换行不用再人工补份额：转出金额由账单净额加找零算出，份额后端按确认日净值反推
+        // 转换行不用再人工补份额：转出金额由账单净额加找零加手续费算出，份额后端按确认日净值反推
         return row.getVarietyKey() != null ? "可导入" : "待注册";
     }
 
@@ -431,26 +663,44 @@ public class AlipayImportServiceImpl implements AlipayImportService {
     private String reasonOf(AlipayImportRow row, AlipayFundOrder order,
                             List<AlipayImportRow.Candidate> candidates) {
         if (order.getAction() == AlipayAction.UNKNOWN) {
-            return "商品名称里没有识别到买入、卖出、分红或转换，请手工处理";
+            return "商品名称里没有识别到买入、卖出、分红或转换，请手工处理；商品名原文：「"
+                    + order.getProductName() + "」";
         }
         if (order.getAction() == AlipayAction.CONVERT) {
             BigDecimal refund = order.getRefundAmount();
+            BigDecimal fee = order.getFeeAmount();
+            StringBuilder text = new StringBuilder("转换转出：账单金额 ").append(plain(order.getAmount()));
             if (refund != null && refund.signum() > 0) {
-                return "账单金额 " + plain(order.getAmount()) + " 元只是转出侧净额，另有 " + plain(refund)
-                        + " 元找零退回余额宝，转出按 " + plain(order.getAmount().add(refund))
-                        + " 元计；转出份额按确认日净值反推，转入侧按账单金额买入";
+                text.append(" 元，另有 ").append(plain(refund)).append(" 元找零退回余额宝");
             }
-            return "转换只有金额，两边份额与净值不在账单里，转出份额按确认日净值反推，提交后请核对一遍";
+            if (fee != null && fee.signum() > 0) {
+                text.append("，赎回费 ").append(plain(fee)).append(" 元");
+            } else {
+                text.append("；账单没有手续费列，若这笔有赎回费请到支付宝「记录详情」核对，否则转出份额会偏少");
+            }
+            text.append("。转出按账单金额加找零加手续费计，共 ").append(plain(row.getTransferOutAmount()))
+                    .append(" 元；转出净值日 ").append(order.getConfirmDate())
+                    .append("，转入净值日 ").append(order.getTransferInDate())
+                    .append("（比转出晚一个交易日）");
+            return text.toString();
         }
         // 分红与转换转入不需要选基金，说明要排在「查不到基金」之前，否则会被误报成未匹配
         if (order.getAction() == AlipayAction.CASH_DIVIDEND) {
             return "现金分红只留档核对，不计入持仓与收益，避免与系统自动推算的除息重复";
         }
         if (order.getAction() == AlipayAction.CONVERT_IN) {
-            return "由「" + order.getNote() + "」；金额按确认日净值折算份额，与买入同口径";
+            return "由「" + order.getNote() + "」；金额按转入净值日 " + order.getConfirmDate()
+                    + " 折算份额，与买入同口径";
         }
         if (candidates.isEmpty()) {
             return "基金全集里没查到「" + order.getFundName() + "」，请先同步基金全集或手工指定代码";
+        }
+        // 只有一个候选但相似度为 null，说明只是模糊查给的参考，不是匹配结果
+        if (candidates.size() == AMBIGUOUS_THRESHOLD && candidates.get(0).getSimilarity() == null) {
+            String guess = candidates.get(0).getFundName();
+            return "基金全集里没有与「" + order.getFundName() + "」相符的基金"
+                    + (guess == null ? "" : "（下面这只只是名字相近的参考，公司或份额类别并不一致：" + guess + "）")
+                    + "，请不要按它导入，请核对代码后手工指定";
         }
         if (candidates.size() > AMBIGUOUS_THRESHOLD) {
             return "名称相似的有 " + candidates.size() + " 只，请选定具体那一个";
@@ -460,12 +710,16 @@ public class AlipayImportServiceImpl implements AlipayImportService {
         }
         // 蚂蚁财富用全称、天天基金用简称，两边叫法不同时要说清是按什么对上的
         String matched = candidates.get(0).getFundName();
+        StringBuilder text = new StringBuilder();
         if (matched != null && !matched.equals(order.getFundName())) {
             Double score = candidates.get(0).getSimilarity();
-            return "按名称相似度 " + (score == null ? "1" : score) + " 对到「" + matched
-                    + "」（账单写的是「" + order.getFundName() + "」），确认无误再导入";
+            text.append("按名称相似度 ").append(score == null ? "1" : score).append(" 对到「")
+                    .append(matched).append("」（账单写的是「").append(order.getFundName())
+                    .append("」），确认无误再导入；");
         }
-        return "确认日期 " + order.getConfirmDate() + "（按 15:00 口径换算）";
+        text.append("成交净值日 ").append(order.getConfirmDate()).append("（下单日 ")
+                .append(order.getOrderDate()).append("，按 15:00 与交易日历换算）");
+        return text.toString();
     }
 
     /**
@@ -475,6 +729,70 @@ public class AlipayImportServiceImpl implements AlipayImportService {
      * @return 可勾选返回 true
      */
     private Boolean selectableOf(AlipayImportRow row) {
+        // 待确认身份的行不能勾选，否则提交时才失败，等于让人白做一遍
+        if (Boolean.TRUE.equals(row.getNeedsIdentity())) {
+            return Boolean.FALSE;
+        }
         return "可导入".equals(row.getStatus()) && row.getAmount() != null;
+    }
+
+    /**
+     * 判定某行能否免人工确认：名称唯一命中已注册品种，且金额能整除当日净值到分
+     *
+     * <p>两个条件都满足才免确认。只满足一个时仍要人看一眼：名称相似可能对错份额类别，
+     * 金额除不尽说明当天不是这个净值日。</p>
+     *
+     * @param row 待确认行
+     * @return 免确认返回 true
+     */
+    @Override
+    public Boolean autoConfirmable(AlipayImportRow row) {
+        if (row == null || row.getVarietyKey() == null || row.getAmount() == null
+                || row.getAmount().signum() <= 0) {
+            return Boolean.FALSE;
+        }
+        // 名称必须唯一命中，多个候选一律留给人选
+        if (row.getCandidates() == null || row.getCandidates().size() != AMBIGUOUS_THRESHOLD) {
+            return Boolean.FALSE;
+        }
+        AlipayImportRow.Candidate only = row.getCandidates().get(0);
+        if (!Boolean.TRUE.equals(only.getRegistered())) {
+            return Boolean.FALSE;
+        }
+        LocalDate date = row.getConfirmDate();
+        if (date == null) {
+            return Boolean.FALSE;
+        }
+        String code = only.getFundCode();
+        if (code == null || code.isBlank()) {
+            return Boolean.FALSE;
+        }
+        FundNetWorthPoint point = netWorthOn(date, code);
+        if (point == null || point.getUnitNetWorth() == null
+                || point.getUnitNetWorth().signum() <= 0) {
+            return Boolean.FALSE;
+        }
+        // 金额按该净值折份额后，回乘金额必须与账单一致到分
+        BigDecimal shares = row.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
+        BigDecimal back = shares.multiply(point.getUnitNetWorth())
+                .setScale(2, RoundingMode.HALF_UP);
+        return back.subtract(row.getAmount()).abs().compareTo(new BigDecimal("0.01")) <= 0;
+    }
+
+    /**
+     * 取指定日期当日或之前最近的净值点
+     *
+     * @param date 成交净值日
+     * @param code 6 位基金代码
+     * @return 净值点，取不到返回 null
+     */
+    private FundNetWorthPoint netWorthOn(LocalDate date, String code) {
+        // 净值服务缺失时只是不能免确认，不该让整个预览失败
+        if (fundNetWorthService == null) {
+            return null;
+        }
+        List<FundNetWorthPoint> points = fundNetWorthService.listRange(code,
+                date.minusDays(NET_WORTH_LOOKBACK_DAYS), date);
+        return points.isEmpty() ? null : points.get(points.size() - 1);
     }
 }

@@ -29,6 +29,14 @@ public interface FundDisambiguateService {
     VarietyVO confirm(FundConfirmRequest request);
 
     /**
+     * 按代码补拉净值，返回新增条数；供导入前或缺数据时手动触发
+     *
+     * @param code 6 位基金代码
+     * @return 新增净值条数，拉取失败返回 -1
+     */
+    int refreshNetWorth(String code);
+
+    /**
      * 强制刷新基金全集缓存
      *
      * @return 同步结果

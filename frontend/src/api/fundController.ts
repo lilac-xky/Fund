@@ -44,3 +44,30 @@ export async function disambiguate(
     ...(options || {}),
   })
 }
+
+/** 按代码补拉净值，供账单导入前或缺数据时手动触发 POST /api/fund/networth/refresh */
+export async function refreshNetWorth(
+  body: API.FundCodeResolveRequest,
+  options?: { [key: string]: any },
+) {
+  return request<API.ResultInteger>('/api/fund/networth/refresh', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    data: body,
+    ...(options || {}),
+  })
+}
+
+/** 按手填代码反查基金名称，只回填供核对，不注册品种 POST /api/fund/resolve */
+export async function resolve(body: API.FundCodeResolveRequest, options?: { [key: string]: any }) {
+  return request<API.ResultFundCodeResolveVO>('/api/fund/resolve', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    data: body,
+    ...(options || {}),
+  })
+}

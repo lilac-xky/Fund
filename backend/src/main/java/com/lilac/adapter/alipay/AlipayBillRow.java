@@ -25,6 +25,11 @@ public class AlipayBillRow {
     private LocalDateTime createdTime;
 
     /**
+     * 最近修改时间；创建时间晚于它时说明创建时间填的是确认时刻，下单日必须改用交易号日
+     */
+    private LocalDateTime modifiedTime;
+
+    /**
      * 下单日，取自交易号前 8 位；账单的「交易创建时间」在卖出与转换行里是确认时间，不能拿来算净值
      */
     private LocalDate orderDate;
