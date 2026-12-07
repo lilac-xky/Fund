@@ -215,6 +215,22 @@ public class FundNetWorthServiceImpl implements FundNetWorthService {
     }
 
     /**
+     * 查询某只基金在库内的最早净值日期
+     *
+     * @param fundCode 6 位基金代码
+     * @return 最早净值日期，无数据返回 null
+     */
+    @Override
+    public LocalDate earliestDate(String fundCode) {
+        FundNetWorth earliest = fundNetWorthMapper.selectOneByQuery(QueryWrapper.create()
+                .select(FundNetWorth::getNetWorthDate)
+                .eq(FundNetWorth::getFundCode, fundCode)
+                .orderBy(FundNetWorth::getNetWorthDate, true)
+                .limit(1));
+        return earliest == null ? null : earliest.getNetWorthDate();
+    }
+
+    /**
      * 挑出库内尚不存在的净值点，已存在的日期按原值保留
      *
      * @param fundCode 6 位基金代码

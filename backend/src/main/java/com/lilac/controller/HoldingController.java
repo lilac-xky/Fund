@@ -6,16 +6,19 @@ import com.lilac.domain.dto.holding.HoldingChangeQueryRequest;
 import com.lilac.domain.dto.holding.HoldingChangeRevokeRequest;
 import com.lilac.domain.dto.holding.HoldingChangeUpdateRequest;
 import com.lilac.domain.dto.holding.HoldingConvertRequest;
+import com.lilac.domain.dto.holding.HoldingImportRequest;
 import com.lilac.domain.dto.holding.HoldingQueryRequest;
 import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.result.Result;
 import com.lilac.domain.vo.HoldingChangeVO;
 import com.lilac.domain.vo.HoldingConvertVO;
+import com.lilac.domain.vo.HoldingImportResultVO;
 import com.lilac.domain.vo.HoldingOverviewVO;
 import com.lilac.domain.vo.HoldingSummaryVO;
 import com.lilac.domain.vo.HoldingVarietyVO;
 import com.lilac.domain.vo.HoldingVO;
 import com.lilac.enums.HttpsCodeEnum;
+import com.lilac.service.HoldingImportService;
 import com.lilac.service.HoldingService;
 import com.lilac.utils.ThrowUtils;
 import jakarta.annotation.Resource;
@@ -37,6 +40,9 @@ public class HoldingController {
 
     @Resource
     private HoldingService holdingService;
+
+    @Resource
+    private HoldingImportService holdingImportService;
 
     /**
      * 统一查询持仓，各条件为空时不过滤
@@ -93,6 +99,14 @@ public class HoldingController {
     @PostMapping("/convert")
     public Result<HoldingConvertVO> convert(@RequestBody HoldingConvertRequest request) {
         return Result.success(holdingService.convert(request));
+    }
+
+    /**
+     * 账单批量导入，整批在一个事务内按成交日回放，任一行失败整批回滚
+     */
+    @PostMapping("/import")
+    public Result<HoldingImportResultVO> importBatch(@RequestBody HoldingImportRequest request) {
+        return Result.success(holdingImportService.importBatch(request));
     }
 
     /**

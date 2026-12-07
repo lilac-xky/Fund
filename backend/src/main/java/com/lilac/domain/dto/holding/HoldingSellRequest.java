@@ -47,5 +47,10 @@ public class HoldingSellRequest implements Serializable {
      */
     private String note;
 
+    /**
+     * 是否清空该品种全部剩余份额，账单标注「清仓」时用它，差额不足一份也一并卖掉
+     */
+    private Boolean clearAll;
+
     private static final long serialVersionUID = 1L;
 }

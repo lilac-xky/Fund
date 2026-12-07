@@ -74,6 +74,11 @@ public class HoldingServiceImpl implements HoldingService {
     private static final int RATE_SCALE = 2;
 
     /**
+     * holding_change.note 的列宽，超长会直接触发数据库截断异常
+     */
+    private static final int NOTE_MAX_LENGTH = 255;
+
+    /**
      * 按需拉取净值的节流时长，分钟
      */
     private static final long SYNC_THROTTLE_MINUTES = 30;
@@ -302,8 +307,15 @@ public class HoldingServiceImpl implements HoldingService {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         ThrowUtils.throwIf(available.signum() <= 0, HttpsCodeEnum.PARAMS_ERROR,
                 "品种 " + varietyKey + " 没有持有中的持仓，无法卖出");
-        ThrowUtils.throwIf(sellShares.compareTo(available) > 0, HttpsCodeEnum.PARAMS_ERROR,
+        // 清仓语义：账单标注清仓、或卖出量与持有量差不到 1% 时，把剩余份额一并卖掉
+        boolean clearAll = Boolean.TRUE.equals(request.getClearAll())
+                || withinRoundingGap(sellShares, available);
+        ThrowUtils.throwIf(!clearAll && sellShares.compareTo(available) > 0,
+                HttpsCodeEnum.PARAMS_ERROR,
                 "卖出份额超过当前持有 " + plain(available) + " 份");
+        if (clearAll) {
+            sellShares = available;
+        }
 
         // 先进先出：按建仓日期从早到晚逐条扣减，补录早前的卖出只扣当时已存在的批次
         List<Holding> deductables = holdings.stream()
@@ -314,7 +326,8 @@ public class HoldingServiceImpl implements HoldingService {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         ThrowUtils.throwIf(deductable.signum() <= 0, HttpsCodeEnum.PARAMS_ERROR,
                 tradeDate + " 当日尚无已建仓的批次，无法按该日期卖出");
-        ThrowUtils.throwIf(sellShares.compareTo(deductable) > 0, HttpsCodeEnum.PARAMS_ERROR,
+        ThrowUtils.throwIf(!clearAll && sellShares.compareTo(deductable) > 0,
+                HttpsCodeEnum.PARAMS_ERROR,
                 "按卖出日 " + tradeDate + " 口径只有 " + plain(deductable) + " 份已建仓，"
                         + "请核对卖出日期或份额");
 
@@ -1315,10 +1328,27 @@ public class HoldingServiceImpl implements HoldingService {
         change.setUnitPrice(unitPrice);
         change.setAfterShares(after);
         change.setOpenDate(openDate);
-        change.setNote(note);
+        change.setNote(clipNote(note));
         change.setHoldingId(holdingId);
         change.setBeforeShares(beforeShares);
         holdingChangeMapper.insertSelective(change);
+    }
+
+    /**
+     * 截断备注到列宽以内，超长时保留前半段，避免整批导入被数据库拒绝
+     *
+     * <p>转换转出的备注会拼上扣减明细，多笔卖出叠起来能超过 255 字符；
+     * 备注是留痕信息，截断比让整笔交易失败更可取。</p>
+     *
+     * @param note 原始备注
+     * @return 截断后的备注
+     */
+    private String clipNote(String note) {
+        if (note == null || note.length() <= NOTE_MAX_LENGTH) {
+            return note;
+        }
+        // 留一位给省略号，让人知道这里被截过
+        return note.substring(0, NOTE_MAX_LENGTH - 1) + "…";
     }
 
     /**
@@ -1368,6 +1398,31 @@ public class HoldingServiceImpl implements HoldingService {
      */
     private String plain(BigDecimal value) {
         return value == null ? "0" : value.stripTrailingZeros().toPlainString();
+    }
+
+    /**
+     * 判断卖出量与持有量是否只差舍入零头，残渣不超过 0.5 份即视为清仓
+     *
+     * <p>每笔 金额÷净值 各自取两位小数，几十笔累加后必然差几分之一份。
+     * 支付宝的份额本身就是两位小数，0.5 份以内的残值只可能是舍入产物，
+     * 不是真实持仓，留着会让清仓的基金永远挂着一点余额。</p>
+     *
+     * @param sellShares 计划卖出份额
+     * @param available  当前持有份额
+     * @return 视为清仓返回 true
+     */
+    private boolean withinRoundingGap(BigDecimal sellShares, BigDecimal available) {
+        if (sellShares == null || available == null || available.signum() <= 0) {
+            return false;
+        }
+        if (sellShares.compareTo(available) > 0) {
+            return false;
+        }
+        BigDecimal gap = available.subtract(sellShares);
+        // 残渣不超过 0.5 份，且占持有量不到百分之一
+        BigDecimal ratio = gap.divide(available, 6, RoundingMode.HALF_UP);
+        return gap.compareTo(new BigDecimal("0.5")) <= 0
+                && ratio.compareTo(new BigDecimal("0.01")) <= 0;
     }
 
     /**
