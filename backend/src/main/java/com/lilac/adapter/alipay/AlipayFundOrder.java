@@ -44,14 +44,29 @@ public class AlipayFundOrder {
     private BigDecimal amount;
 
     /**
-     * 下单时间，即账单里的交易创建时间
+     * 下单时间，即账单里的交易创建时间；创建时间不可信时为 null
      */
     private LocalDateTime orderTime;
 
     /**
-     * 按 15:00 口径换算出的净值确认日，交易日 15 点后顺延
+     * 账单里的交易创建时间原值，留档用于判断它是否可信
+     */
+    private LocalDateTime createdTime;
+
+    /**
+     * 真实下单日，取交易号前 8 位，不受 15 点规则影响
+     */
+    private LocalDate orderDate;
+
+    /**
+     * 按 15:00 口径换算出的成交净值日，转出侧与卖出用它
      */
     private LocalDate confirmDate;
+
+    /**
+     * 转换转入侧的成交净值日，比转出侧晚一个交易日
+     */
+    private LocalDate transferInDate;
 
     /**
      * 交易号前 8 位表示的下单日，不做 15 点顺延；转换与它的退款靠这个字段配对
@@ -67,6 +82,11 @@ public class AlipayFundOrder {
      * 转换找零退回余额宝的金额，取自备注「N.NN元转入余额宝」
      */
     private BigDecimal refundAmount;
+
+    /**
+     * 转换转出手续费，元；账单没有这一列，只能人工补或从记录详情抄
+     */
+    private BigDecimal feeAmount;
 
     /**
      * 若该行被判定为退款，其冲销的原交易号
