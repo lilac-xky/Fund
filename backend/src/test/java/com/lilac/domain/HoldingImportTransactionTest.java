@@ -23,7 +23,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 整批导入的事务与错误暴露回归：失败必须给出真实原因，不能被回滚异常盖掉
+ * 分组导入的事务与错误暴露回归：失败必须是可读原因，且只影响出问题的那只基金
  */
 @SpringBootTest
 @Transactional
@@ -75,18 +75,20 @@ class HoldingImportTransactionTest {
         // 不抛 UnexpectedRollbackException，而是返回带原因的失败结果
         HoldingImportResultVO vo = holdingImportService.importBatch(request);
         assertThat(vo.getImportedCount()).isZero();
-        assertThat(vo.getNote()).contains("整批未写入");
+        assertThat(vo.getNote()).contains("被跳过");
         // 关键：原因必须是缺净值，不能是「系统内部错误」或回滚异常
         assertThat(vo.getNote()).doesNotContain("UnexpectedRollback");
-        assertThat(vo.getNote()).contains("净值");
+        assertThat(vo.getRows()).hasSize(1);
+        assertThat(vo.getRows().get(0).getSuccess()).isFalse();
+        assertThat(vo.getRows().get(0).getMessage()).contains("净值");
     }
 
     /**
-     * 一行为失败时整批不写入，成功的那行也不能留
+     * 一只基金失败时只有它自己回滚，同批其他基金照常写入
      */
     @Test
-    @DisplayName("一行失败整批回滚")
-    void oneFailureRollsBackAll() {
+    @DisplayName("一只基金失败只跳过它自己")
+    void oneFailureSkipsOnlyThatFund() {
         HoldingImportRequest request = new HoldingImportRequest();
 
         HoldingImportRow ok = new HoldingImportRow();
@@ -107,9 +109,13 @@ class HoldingImportTransactionTest {
         request.setRows(List.of(ok, bad));
         HoldingImportResultVO vo = holdingImportService.importBatch(request);
 
-        assertThat(vo.getImportedCount()).isZero();
-        // 成功的那行也不该落库
-        assertThat(holdingService.summaryOf(OK_KEY).getTotalShares()).isNull();
+        assertThat(vo.getImportedCount()).isEqualTo(1);
+        assertThat(vo.getSkippedCount()).isEqualTo(1);
+        // 正常那只基金必须落库，不能因为别人失败而一起丢掉
+        assertThat(holdingService.summaryOf(OK_KEY).getTotalShares())
+                .isEqualByComparingTo("10.00");
+        // 失败那只基金一条都不该写入
+        assertThat(holdingService.summaryOf(NO_NAV_KEY).getHolding()).isFalse();
     }
 
     /**

@@ -107,7 +107,7 @@ class HoldingOversellTest {
         HoldingImportResultVO vo = holdingImportService.importBatch(request);
 
         assertThat(vo.getImportedCount()).isZero();
-        assertThat(vo.getNote()).contains("整批未写入");
+        assertThat(vo.getNote()).contains("被跳过");
         // 拒绝后持仓不该被改动
         assertThat(totalShares()).isEqualByComparingTo("10.00");
     }
