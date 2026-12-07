@@ -165,6 +165,11 @@ public class AlipayImportRow {
     private Boolean autoConfirmed;
 
     /**
+     * 账目风险提示：卖出金额大于买入金额、分红再投未记账等会让份额对不上的情形
+     */
+    private String ledgerWarning;
+
+    /**
      * 候选基金
      */
     @Data

@@ -16,6 +16,7 @@ import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.entity.Holding;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.ledger.HoldingLedgerReplayer;
 import com.lilac.domain.vo.HoldingBatchVO;
 import com.lilac.domain.vo.HoldingChangeVO;
 import com.lilac.domain.vo.HoldingConvertVO;
@@ -93,6 +94,21 @@ public class HoldingServiceImpl implements HoldingService {
      */
     private final Map<String, LocalDateTime> syncThrottle = new ConcurrentHashMap<>();
 
+    /**
+     * 反解卖出净值日时向前回看的自然日数，卖出成交净值日可能早于账单日一两天
+     */
+    private static final int NET_WORTH_SEARCH_BACK_DAYS = 10;
+
+    /**
+     * 反解卖出净值日时向后推进的自然日数，15 点后下单会顺延到下一交易日
+     */
+    private static final int NET_WORTH_SEARCH_AHEAD_DAYS = 5;
+
+    /**
+     * 按金额反算出的份额超出可卖份额时，允许按可卖份额计的最大比例
+     */
+    private static final BigDecimal SHORTFALL_TOLERANCE = new BigDecimal("0.03");
+
     @Resource
     private HoldingMapper holdingMapper;
 
@@ -113,6 +129,9 @@ public class HoldingServiceImpl implements HoldingService {
 
     @Resource
     private DividendCalculator dividendCalculator;
+
+    @Resource
+    private HoldingLedgerReplayer ledgerReplayer;
 
     /**
      * 统一查询未删除的持仓
@@ -190,8 +209,10 @@ public class HoldingServiceImpl implements HoldingService {
         // 份额与成本价按「金额 → 当日净值」解析；手填份额的走原路径，成本价缺省也带当日净值
         BuyFigure figure = resolveBuyFigure(variety, request, openDate);
         ThrowUtils.throwIf(figure == null, HttpsCodeEnum.PARAMS_ERROR,
-                "库内没有 " + openDate + " 当日或之前的净值，无法按金额折算；"
-                        + "请打开一次持仓总览拉取净值，或直接手填份额与成本价");
+                noNetWorthReason(variety, openDate));
+        // 募集期买入的确认日会早于成立日，净值落在成立日，批次日期要跟着落到那天
+        openDate = figure.openDate() == null ? openDate : figure.openDate();
+        boolean backdated = ledgerReplayer.hasSellOnOrAfter(varietyKey, openDate);
 
         Holding holding = new Holding();
         holding.setVarietyKey(varietyKey);
@@ -205,6 +226,10 @@ public class HoldingServiceImpl implements HoldingService {
         // 备注只在真有说明时写；「身份回显」这类可由品种行推出的信息不再塞进留痕
         saveChange(varietyKey, HoldingChangeType.BUY, figure.shares(), figure.costPrice(), after,
                 holding.getOpenDate(), note, holding.getId(), null, request.getTradeNo());
+        // 补录的买入早于已有卖出时，那些卖出该扣哪一批会变，整只基金重放一遍
+        if (backdated && ledgerReplayer.reconciles(varietyKey)) {
+            ledgerReplayer.rebuildOrFail(varietyKey);
+        }
         log.info("买入入库 varietyKey={} shares={} cost={} 金额={}", varietyKey,
                 figure.shares(), figure.costPrice(), request.getAmount());
         return BeanUtil.copyProperties(holding, HoldingVO.class);
@@ -216,35 +241,95 @@ public class HoldingServiceImpl implements HoldingService {
      * @param variety  品种
      * @param request  买入请求
      * @param openDate 建仓日期
-     * @return 份额与成本价，净值取不到且无法拉取时为 null
+     * @return 份额、成本价与实际计价日，净值取不到且无法拉取时为 null
      */
     private BuyFigure resolveBuyFigure(Variety variety, HoldingBuyRequest request, LocalDate openDate) {
         if (request.getShares() != null && request.getShares().signum() > 0
                 && request.getCostPrice() != null && request.getCostPrice().signum() > 0) {
-            return new BuyFigure(request.getShares(), request.getCostPrice());
+            return new BuyFigure(request.getShares(), request.getCostPrice(), null);
         }
         if (request.getAmount() == null || request.getAmount().signum() <= 0) {
             // 只缺成本价：用当日净值补上，份额已有
             if (request.getShares() != null && request.getShares().signum() > 0) {
-                FundNetWorthPoint point = netWorthOnOrBefore(variety, openDate);
+                FundNetWorthPoint point = netWorthForBuy(variety, openDate);
                 if (point == null || point.getUnitNetWorth() == null) {
                     return null;
                 }
-                return new BuyFigure(request.getShares(), point.getUnitNetWorth());
+                return new BuyFigure(request.getShares(), point.getUnitNetWorth(),
+                        pricedDate(point, openDate));
             }
             return null;
         }
-        FundNetWorthPoint point = netWorthOnOrBefore(variety, openDate);
+        FundNetWorthPoint point = netWorthForBuy(variety, openDate);
         if (point == null || point.getUnitNetWorth() == null) {
             return null;
         }
         // 手填份额 + 金额：成本价由金额反推；只有金额：份额与成本价都由净值折算
         if (request.getShares() != null && request.getShares().signum() > 0) {
             return new BuyFigure(request.getShares(), request.getAmount()
-                    .divide(request.getShares(), PRICE_SCALE, RoundingMode.HALF_UP));
+                    .divide(request.getShares(), PRICE_SCALE, RoundingMode.HALF_UP),
+                    pricedDate(point, openDate));
         }
         BigDecimal shares = request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
-        return new BuyFigure(shares, point.getUnitNetWorth());
+        return new BuyFigure(shares, point.getUnitNetWorth(), pricedDate(point, openDate));
+    }
+
+    /**
+     * 取买入计价用的净值点：建仓日早于净值首日时说明基金还在募集期，按成立日净值（面值 1.0000）折算
+     *
+     * @param variety  品种
+     * @param openDate 建仓日期
+     * @return 净值点，取不到返回 null
+     */
+    private FundNetWorthPoint netWorthForBuy(Variety variety, LocalDate openDate) {
+        FundNetWorthPoint point = netWorthOnOrBefore(variety, openDate);
+        if (point != null) {
+            return point;
+        }
+        if (variety == null || variety.getVarietyCode() == null) {
+            return null;
+        }
+        // 库内首条净值就是成立日净值，募集期认购按它折算
+        List<FundNetWorthPoint> head = fundNetWorthService.listRange(variety.getVarietyCode(), null, openDate.plusDays(30));
+        if (head.isEmpty()) {
+            return null;
+        }
+        FundNetWorthPoint first = head.get(0);
+        return first.getNetWorthDate() != null && first.getNetWorthDate().isAfter(openDate) ? first : null;
+    }
+
+    /**
+     * 取实际计价日：净值日晚于确认日说明基金当时还没成立，批次日期要落到净值日
+     *
+     * @param point    计价用的净值点
+     * @param openDate 请求的确认日
+     * @return 计价日，与确认日一致时返回 null 表示无需改动
+     */
+    private LocalDate pricedDate(FundNetWorthPoint point, LocalDate openDate) {
+        if (point.getNetWorthDate() == null || !point.getNetWorthDate().isAfter(openDate)) {
+            return null;
+        }
+        log.info("确认日 {} 早于该基金净值首日 {}，按净值的计价日建仓", openDate, point.getNetWorthDate());
+        return point.getNetWorthDate();
+    }
+
+    /**
+     * 拼「取不到净值」的可读原因，区分基金当时尚未成立与纯粹缺数据
+     *
+     * @param variety  品种
+     * @param openDate 建仓日期
+     * @return 原因
+     */
+    private String noNetWorthReason(Variety variety, LocalDate openDate) {
+        LocalDate earliest = variety == null || variety.getVarietyCode() == null
+                ? null : fundNetWorthService.earliestDate(variety.getVarietyCode());
+        // 净值首日晚于建仓日，说明这一天基金还不存在，让使用者改日期而不是去等净值
+        if (earliest != null && earliest.isAfter(openDate)) {
+            return "该基金净值自 " + earliest + " 起才有（多为新基金成立日），" + openDate
+                    + " 尚未成立，无法按金额折算；请确认这笔的确认日，或手填份额与成本价";
+        }
+        return "库内没有 " + openDate + " 当日或之前的净值，无法按金额折算；"
+                + "请打开一次持仓总览拉取净值，或直接手填份额与成本价";
     }
 
     /**
@@ -271,9 +356,9 @@ public class HoldingServiceImpl implements HoldingService {
     }
 
     /**
-     * 买入解析结果
+     * 买入解析结果，计价日为 null 表示沿用请求里的建仓日
      */
-    private record BuyFigure(BigDecimal shares, BigDecimal costPrice) {
+    private record BuyFigure(BigDecimal shares, BigDecimal costPrice, LocalDate openDate) {
     }
 
     /**
@@ -288,7 +373,7 @@ public class HoldingServiceImpl implements HoldingService {
         ThrowUtils.throwIf(request == null, HttpsCodeEnum.PARAMS_ERROR);
         String varietyKey = trimKey(request.getVarietyKey());
         ThrowUtils.throwIf(varietyKey == null, HttpsCodeEnum.PARAMS_ERROR, "品种业务主键不能为空");
-        // 支付宝订单只有金额，缺份额时按卖出日净值反算，与买入的「金额折算」对称
+        // 支付宝订单只有金额，缺份额时按卖出日与附近的净值反解出份额与成交净值
         BigDecimal sellShares = resolveSellShares(request, varietyKey);
         ThrowUtils.throwIf(sellShares == null || sellShares.signum() <= 0,
                 HttpsCodeEnum.PARAMS_ERROR, "卖出份额必须为正数");
@@ -297,26 +382,103 @@ public class HoldingServiceImpl implements HoldingService {
         ThrowUtils.throwIf(tradeDate.isAfter(LocalDate.now()), HttpsCodeEnum.PARAMS_ERROR,
                 "卖出日期不能晚于今天");
 
-        List<Holding> holdings = holdingMapper.selectListByQuery(QueryWrapper.create()
-                .eq(Holding::getVarietyKey, varietyKey)
-                .eq(Holding::getStatus, HoldingStatus.HOLDING)
-                .orderBy(Holding::getOpenDate, true)
-                .orderBy(Holding::getId, true));
-        BigDecimal available = holdings.stream()
-                .map(Holding::getShares)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal available = totalShares(varietyKey);
         ThrowUtils.throwIf(available.signum() <= 0, HttpsCodeEnum.PARAMS_ERROR,
                 "品种 " + varietyKey + " 没有持有中的持仓，无法卖出");
         // 清仓语义：账单标注清仓、或卖出量与持有量差不到 1% 时，把剩余份额一并卖掉
         boolean clearAll = Boolean.TRUE.equals(request.getClearAll())
                 || withinRoundingGap(sellShares, available);
+        if (clearAll) {
+            sellShares = available;
+        } else if (Boolean.TRUE.equals(request.getTolerateShortfall())) {
+            // 账单反算的份额允许小幅超出，超出部分按可卖份额计；超出太多说明是真缺记录，仍要报错
+            sellShares = capToSellable(sellShares, varietyKey, tradeDate);
+        }
         ThrowUtils.throwIf(!clearAll && sellShares.compareTo(available) > 0,
                 HttpsCodeEnum.PARAMS_ERROR,
                 "卖出份额超过当前持有 " + plain(available) + " 份");
-        if (clearAll) {
-            sellShares = available;
-        }
+        ThrowUtils.throwIf(sellShares.signum() <= 0, HttpsCodeEnum.PARAMS_ERROR,
+                tradeDate + " 当日尚无已建仓的批次，无法按该日期卖出");
 
+        // 账本本就对得上时先记这笔卖出去回放整只基金，补录早前的卖出不会再被后续卖出抢走批次
+        if (ledgerReplayer.reconciles(varietyKey)) {
+            return sellByLedger(request, varietyKey, tradeDate, sellShares);
+        }
+        // 账本与页面已经对不上（老数据只追加过更正说明），退回就地先进先出，避免静默改错账
+        log.warn("持仓账本回放与页面不一致，卖出退回先进先出 varietyKey={}", varietyKey);
+        return sellByFifo(request, varietyKey, tradeDate, sellShares, available, clearAll);
+    }
+
+    /**
+     * 按整只基金回放的方式记账：先写卖出留痕，再按日期重放，跑不通就整体回滚
+     *
+     * @param request    卖出请求
+     * @param varietyKey 品种业务主键
+     * @param tradeDate  卖出日
+     * @param sellShares 卖出份额
+     * @return 变动后仍持有中的持仓
+     */
+    private List<HoldingVO> sellByLedger(HoldingSellRequest request, String varietyKey,
+                                         LocalDate tradeDate, BigDecimal sellShares) {
+        HoldingChange change = insertSellChange(request, varietyKey, tradeDate, sellShares);
+        List<HoldingLedgerReplayer.Event> events = ledgerReplayer.events(varietyKey);
+        HoldingLedgerReplayer.Outcome outcome = ledgerReplayer.replay(events);
+        // 份额不足说明这条流水在日期上排不进去，删掉刚写的留痕并明确告诉使用者缺什么
+        if (outcome.conflict() != null) {
+            holdingChangeMapper.deleteById(change.getId());
+            throw new BusinessException(HttpsCodeEnum.PARAMS_ERROR,
+                    "按卖出日 " + tradeDate + " 口径只有 "
+                            + plain(stillHeldAfterConflict(varietyKey, tradeDate, sellShares))
+                            + " 份已建仓，请核对卖出日期或份额（账本明细：" + outcome.conflict() + "）");
+        }
+        ledgerReplayer.rebuild(varietyKey, outcome);
+        // 回放才知道这笔扣了哪几批，把明细补进备注，历史里仍然看得出先进先出的路径
+        change.setNote(clipNote(mergeNote(sellNote(request), deductDetail(varietyKey, sellShares, tradeDate))));
+        holdingChangeMapper.update(change);
+        log.info("卖出记账 varietyKey={} shares={} 卖出日={} 留痕={}", varietyKey, sellShares,
+                tradeDate, change.getId());
+        return listHolding(byVariety(varietyKey)).stream()
+                .filter(holding -> holding.getStatus() == HoldingStatus.HOLDING)
+                .toList();
+    }
+
+    /**
+     * 算出按某卖出日口径实际可卖的份额，用于报错时说清到底卡在多少份
+     *
+     * @param varietyKey 品种业务主键
+     * @param tradeDate  卖出日
+     * @param requested  申请卖出的份额
+     * @return 可卖份额，可卖不足申请时返回可卖值
+     */
+    private BigDecimal stillHeldAfterConflict(String varietyKey, LocalDate tradeDate, BigDecimal requested) {
+        BigDecimal sellable = holdingMapper.selectListByQuery(QueryWrapper.create()
+                        .eq(Holding::getVarietyKey, varietyKey)
+                        .eq(Holding::getStatus, HoldingStatus.HOLDING)).stream()
+                .filter(holding -> holding.getOpenDate() == null || !holding.getOpenDate().isAfter(tradeDate))
+                .map(Holding::getShares)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        return sellable.min(requested);
+    }
+
+    /**
+     * 就地先进先出记账，用于账本此前已经对不上的兜底路径
+     *
+     * @param request    卖出请求
+     * @param varietyKey 品种业务主键
+     * @param tradeDate  卖出日
+     * @param sellShares 卖出份额
+     * @param available  当前持有合计
+     * @param clearAll   是否按清仓处理
+     * @return 变动后仍持有中的持仓
+     */
+    private List<HoldingVO> sellByFifo(HoldingSellRequest request, String varietyKey,
+                                       LocalDate tradeDate, BigDecimal sellShares,
+                                       BigDecimal available, boolean clearAll) {
+        List<Holding> holdings = holdingMapper.selectListByQuery(QueryWrapper.create()
+                .eq(Holding::getVarietyKey, varietyKey)
+                .eq(Holding::getStatus, HoldingStatus.HOLDING)
+                .orderBy(Holding::getOpenDate, true)
+                .orderBy(Holding::getId, true));
         // 先进先出：按建仓日期从早到晚逐条扣减，补录早前的卖出只扣当时已存在的批次
         List<Holding> deductables = holdings.stream()
                 .filter(holding -> holding.getOpenDate() == null || !holding.getOpenDate().isAfter(tradeDate))
@@ -331,7 +493,6 @@ public class HoldingServiceImpl implements HoldingService {
                 "按卖出日 " + tradeDate + " 口径只有 " + plain(deductable) + " 份已建仓，"
                         + "请核对卖出日期或份额");
 
-        // 先进先出：按建仓日期从早到晚逐条扣减
         BigDecimal remaining = sellShares;
         List<String> deductNotes = new ArrayList<>();
         BigDecimal weightedCost = BigDecimal.ZERO;
@@ -345,11 +506,9 @@ public class HoldingServiceImpl implements HoldingService {
                     + holding.getOpenDate() + "）");
             BigDecimal left = holding.getShares().subtract(take);
             remaining = remaining.subtract(take);
+            holding.setShares(left);
             if (left.signum() == 0) {
-                holding.setShares(left);
                 holding.setStatus(HoldingStatus.CLOSED);
-            } else {
-                holding.setShares(left);
             }
             holdingMapper.update(holding);
         }
@@ -370,14 +529,103 @@ public class HoldingServiceImpl implements HoldingService {
                 tradeDate, priceNote, null, available, request.getTradeNo());
         log.info("卖出扣减 varietyKey={} shares={} 均价={} 卖出日={}", varietyKey, sellShares,
                 avgPrice, tradeDate);
-        // 只返回仍持有中的记录，已清仓的留在历史里
         return listHolding(byVariety(varietyKey)).stream()
                 .filter(holding -> holding.getStatus() == HoldingStatus.HOLDING)
                 .toList();
     }
 
     /**
-     * 解析卖出份额：手填份额优先，只有金额时按卖出日当日或之前最近净值反算
+     * 写入一条卖出留痕，份额与净值先落库，份额前后的合计由回放补齐
+     *
+     * @param request    卖出请求
+     * @param varietyKey 品种业务主键
+     * @param tradeDate  卖出日
+     * @param sellShares 卖出份额
+     * @return 已写入的留痕
+     */
+    private HoldingChange insertSellChange(HoldingSellRequest request, String varietyKey,
+                                           LocalDate tradeDate, BigDecimal sellShares) {
+        HoldingChange change = new HoldingChange();
+        change.setTradeNo(request.getTradeNo() == null || request.getTradeNo().isBlank()
+                ? null : request.getTradeNo().strip());
+        change.setVarietyKey(varietyKey);
+        change.setChangeType(HoldingChangeType.SELL);
+        change.setShares(sellShares);
+        change.setUnitPrice(request.getUnitPrice() != null && request.getUnitPrice().signum() > 0
+                ? request.getUnitPrice() : null);
+        change.setOpenDate(tradeDate);
+        change.setNote(clipNote(sellNote(request)));
+        holdingChangeMapper.insertSelective(change);
+        return change;
+    }
+
+    /**
+     * 拼卖出留痕的备注，账单导入要写明来由，免得历史里看着像普通卖出
+     *
+     * @param request 卖出请求
+     * @return 备注
+     */
+    private String sellNote(HoldingSellRequest request) {
+        String note = request.getNote();
+        return note == null || note.isBlank() ? "按先进先出扣减" : note.strip() + "；按先进先出扣减";
+    }
+
+    /**
+     * 把补充说明接在已有备注后面，已有备注以它结尾时不重复追加
+     *
+     * @param note   原备注
+     * @param extra  追加说明，为空返回原备注
+     * @return 合并后的备注
+     */
+    private String mergeNote(String note, String extra) {
+        if (extra == null || extra.isBlank()) {
+            return note;
+        }
+        return note == null || note.isBlank() ? extra : note + "；" + extra;
+    }
+
+    /**
+     * 按卖出日回放一遍，列出这笔卖出实际扣了哪几批，供留痕展示
+     *
+     * @param varietyKey 品种业务主键
+     * @param sellShares 卖出份额
+     * @param tradeDate  卖出日
+     * @return 扣减明细，拼不出来返回空串
+     */
+    private String deductDetail(String varietyKey, BigDecimal sellShares, LocalDate tradeDate) {
+        return ledgerReplayer.deductDetail(varietyKey, sellShares, tradeDate);
+    }
+
+    /**
+     * 只允许卖到该日期为止已建仓的份额，用于按金额反算出的份额小幅超出时的兜底
+     *
+     * @param sellShares 反算出的份额
+     * @param varietyKey 品种业务主键
+     * @param tradeDate  卖出日
+     * @return 可卖份额
+     */
+    private BigDecimal capToSellable(BigDecimal sellShares, String varietyKey, LocalDate tradeDate) {
+        BigDecimal sellable = holdingMapper.selectListByQuery(QueryWrapper.create()
+                        .eq(Holding::getVarietyKey, varietyKey)
+                        .eq(Holding::getStatus, HoldingStatus.HOLDING)).stream()
+                .filter(holding -> holding.getOpenDate() == null || !holding.getOpenDate().isAfter(tradeDate))
+                .map(Holding::getShares)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (sellShares.compareTo(sellable) <= 0 || sellable.signum() <= 0) {
+            return sellShares;
+        }
+        // 净值日差一天会让反算份额偏大一两个百分点，这类只按已建仓份额处理
+        BigDecimal gap = sellShares.subtract(sellable);
+        if (gap.divide(sellable, 6, RoundingMode.HALF_UP).compareTo(SHORTFALL_TOLERANCE) > 0) {
+            return sellShares;
+        }
+        log.info("按金额反算的份额小幅超出，按已建仓份额处理 varietyKey={} 反算={} 可卖={}",
+                varietyKey, plain(sellShares), plain(sellable));
+        return sellable;
+    }
+
+    /**
+     * 解析卖出份额：手填份额优先，只有金额时在成交日附近反解出「回乘金额对得上」的净值日
      *
      * @param request    卖出请求
      * @param varietyKey 品种业务主键
@@ -396,14 +644,93 @@ public class HoldingServiceImpl implements HoldingService {
             return null;
         }
         LocalDate tradeDate = request.getTradeDate() == null ? LocalDate.now() : request.getTradeDate();
-        FundNetWorthPoint point = netWorthOnOrBefore(variety, tradeDate);
-        if (point == null || point.getUnitNetWorth() == null
-                || point.getUnitNetWorth().signum() <= 0) {
-            return null;
+        BigDecimal available = totalShares(varietyKey);
+        List<FundNetWorthPoint> window = fundNetWorthService.listRange(variety.getVarietyCode(),
+                tradeDate.minusDays(NET_WORTH_SEARCH_BACK_DAYS), tradeDate.plusDays(NET_WORTH_SEARCH_AHEAD_DAYS));
+        if (window.isEmpty()) {
+            FundNetWorthPoint point = netWorthOnOrBefore(variety, tradeDate);
+            if (point == null || point.getUnitNetWorth() == null || point.getUnitNetWorth().signum() <= 0) {
+                return null;
+            }
+            request.setUnitPrice(point.getUnitNetWorth());
+            return request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
         }
-        // 金额按此净值折成份额，这个净值就是成交净值，回填给记账用
-        request.setUnitPrice(point.getUnitNetWorth());
-        return request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
+        NavMatch match = matchNav(request.getAmount(), window, tradeDate, available);
+        if (match == null) {
+            // 反解不唯一时退回「成交日当日或之前最近净值」，与买入的折算口径一致
+            FundNetWorthPoint point = netWorthOnOrBefore(variety, tradeDate);
+            if (point == null || point.getUnitNetWorth() == null || point.getUnitNetWorth().signum() <= 0) {
+                return null;
+            }
+            request.setUnitPrice(point.getUnitNetWorth());
+            return request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
+        }
+        request.setUnitPrice(match.netWorth());
+        log.info("卖出净值日反解 varietyKey={} 账单日={} 成交净值日={} 净值={}", varietyKey, tradeDate,
+                match.date(), plain(match.netWorth()));
+        return match.shares();
+    }
+
+    /**
+     * 在净值窗口里找能回乘出账单金额的净值日，优先份额不超过持有的那个，其次离成交日最近的
+     *
+     * @param amount    账单金额
+     * @param window    窗口内净值，按日期升序
+     * @param tradeDate 账单成交日
+     * @param available 当前持有合计，为 0 时不作限制
+     * @return 匹配结果，都对不上返回 null
+     */
+    private NavMatch matchNav(BigDecimal amount, List<FundNetWorthPoint> window,
+                              LocalDate tradeDate, BigDecimal available) {
+        NavMatch best = null;
+        for (FundNetWorthPoint point : window) {
+            BigDecimal nav = point.getUnitNetWorth();
+            if (nav == null || nav.signum() <= 0) {
+                continue;
+            }
+            BigDecimal shares = amount.divide(nav, 2, RoundingMode.HALF_UP);
+            if (shares.signum() <= 0) {
+                continue;
+            }
+            // 回乘必须回到账单金额到分，否则这个净值日只是「挨得近」而不是「成交的」
+            if (shares.multiply(nav).setScale(MONEY_SCALE, RoundingMode.HALF_UP)
+                    .subtract(amount).abs().compareTo(new BigDecimal("0.01")) > 0) {
+                continue;
+            }
+            if (available.signum() > 0 && shares.compareTo(available) > 0) {
+                continue;
+            }
+            NavMatch candidate = new NavMatch(point.getNetWorthDate(), nav, shares);
+            if (best == null || closer(candidate.date(), best.date(), tradeDate)) {
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 判断候选净值日是否比当前最优更贴近成交日
+     *
+     * @param candidate 候选日期
+     * @param current   当前最优日期
+     * @param tradeDate 成交日
+     * @return 更近返回 true
+     */
+    private boolean closer(LocalDate candidate, LocalDate current, LocalDate tradeDate) {
+        if (candidate == null) {
+            return false;
+        }
+        if (current == null) {
+            return true;
+        }
+        return Math.abs(candidate.toEpochDay() - tradeDate.toEpochDay())
+                < Math.abs(current.toEpochDay() - tradeDate.toEpochDay());
+    }
+
+    /**
+     * 卖出净值反解结果，净值日、净值与份额一起给出
+     */
+    private record NavMatch(LocalDate date, BigDecimal netWorth, BigDecimal shares) {
     }
 
     /**
@@ -431,22 +758,69 @@ public class HoldingServiceImpl implements HoldingService {
         BigDecimal oldShares = holding.getShares();
         BigDecimal oldCost = holding.getCostPrice();
         LocalDate oldOpenDate = holding.getOpenDate();
-        holding.setShares(request.getShares());
-        holding.setCostPrice(request.getCostPrice());
-        if (request.getOpenDate() != null) {
-            holding.setOpenDate(request.getOpenDate());
+        // 必须在改动留痕之前判断：改完这笔后两侧必然不一致，那时再比就没有意义
+        boolean ledgerTrusted = ledgerReplayer.reconciles(holding.getVarietyKey());
+        String auditNote = "更正批次 " + holding.getId() + "：" + plain(oldShares) + " 份 @ " + plain(oldCost)
+                + " 元/份（建仓 " + oldOpenDate + "）→ " + plain(request.getShares()) + " 份 @ "
+                + plain(request.getCostPrice()) + " 元/份（建仓 " + (request.getOpenDate() == null
+                ? oldOpenDate : request.getOpenDate()) + "）";
+        // 回放以买入留痕为准，批次改了必须把对应留痕一起改，否则重放会退回旧值
+        HoldingChange origin = buyChangeOf(holding.getId());
+        if (origin != null) {
+            origin.setShares(request.getShares());
+            origin.setUnitPrice(request.getCostPrice());
+            if (request.getOpenDate() != null) {
+                origin.setOpenDate(request.getOpenDate());
+            }
+            holdingChangeMapper.update(origin);
+            // 变动历史是审计记录，不就地改旧行，只追加一条更正说明把前后值写清楚
+            saveChange(holding.getVarietyKey(), HoldingChangeType.BUY, request.getShares(),
+                    request.getCostPrice(), totalShares(holding.getVarietyKey()),
+                    request.getOpenDate() == null ? oldOpenDate : request.getOpenDate(),
+                    auditNote, holding.getId());
+        } else {
+            // 早期批次没有买入留痕，回放看不见它；补一条真正的买入事件，而不是只写审计说明
+            saveChange(holding.getVarietyKey(), HoldingChangeType.BUY, request.getShares(),
+                    request.getCostPrice(), totalShares(holding.getVarietyKey()),
+                    request.getOpenDate() == null ? oldOpenDate : request.getOpenDate(),
+                    "补录原始批次 " + holding.getId() + "：" + auditNote, holding.getId());
+            // 补完留痕后账本才完整，这一笔必须重放，否则批次与留痕脱节
+            ledgerTrusted = true;
         }
-        holdingMapper.update(holding);
-        // 变动历史是审计记录，不就地改旧行，只追加一条更正说明把前后值写清楚
-        saveChange(holding.getVarietyKey(), HoldingChangeType.BUY, request.getShares(), request.getCostPrice(),
-                totalShares(holding.getVarietyKey()), holding.getOpenDate(),
-                "更正批次 " + holding.getId() + "：" + plain(oldShares) + " 份 @ " + plain(oldCost)
-                        + " 元/份（建仓 " + oldOpenDate + "）→ " + plain(request.getShares()) + " 份 @ "
-                        + plain(request.getCostPrice()) + " 元/份（建仓 " + holding.getOpenDate() + "）",
-                holding.getId());
-        log.info("持仓批次已更正 id={} key={} shares={} cost={}", holding.getId(), holding.getVarietyKey(),
-                request.getShares(), request.getCostPrice());
-        return BeanUtil.copyProperties(holding, HoldingVO.class);
+        if (ledgerTrusted) {
+            ledgerReplayer.rebuildOrFail(holding.getVarietyKey());
+        } else {
+            // 老基金账本与页面本就不一致，回放会把历次更正算回去，这里只改这一批
+            holding.setShares(request.getShares());
+            holding.setCostPrice(request.getCostPrice());
+            if (request.getOpenDate() != null) {
+                holding.setOpenDate(request.getOpenDate());
+            }
+            holdingMapper.update(holding);
+        }
+        log.info("持仓批次已更正 id={} key={} shares={} cost={} 回放={}", holding.getId(),
+                holding.getVarietyKey(), request.getShares(), request.getCostPrice(), ledgerTrusted);
+        return BeanUtil.copyProperties(holdingMapper.selectOneById(request.getId()), HoldingVO.class);
+    }
+
+    /**
+     * 取某持仓批次对应的原始买入留痕
+     *
+     * @param holdingId 持仓批次主键
+     * @return 留痕，老数据没有留痕时返回 null
+     */
+    private HoldingChange buyChangeOf(Long holdingId) {
+        List<HoldingChange> rows = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .eq(HoldingChange::getHoldingId, holdingId)
+                .eq(HoldingChange::getChangeType, HoldingChangeType.BUY)
+                .orderBy(HoldingChange::getId, true));
+        for (HoldingChange row : rows) {
+            // 更正说明也挂在同一批次上，只有最早那条才是原始买入
+            if (row.getNote() == null || !row.getNote().startsWith("更正批次")) {
+                return row;
+            }
+        }
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
     /**
@@ -466,14 +840,17 @@ public class HoldingServiceImpl implements HoldingService {
         BigDecimal sold = soldShares(holding);
         ThrowUtils.throwIf(sold.signum() > 0, HttpsCodeEnum.PARAMS_ERROR,
                 "该批次已卖出 " + plain(sold) + " 份，撤销会让卖出口径对不上，请改为更正份额");
-        // 逻辑删除，变动历史与误差历史都保留，事后仍可追溯这笔录入
-        holdingMapper.deleteById(holding.getId());
-        saveChange(holding.getVarietyKey(), HoldingChangeType.SELL, holding.getShares(), holding.getCostPrice(),
-                totalShares(holding.getVarietyKey()), holding.getOpenDate(),
-                "撤销录入错误的批次 " + holding.getId() + "（" + plain(holding.getShares()) + " 份 @ "
-                        + plain(holding.getCostPrice()) + " 元/份，买入 " + holding.getOpenDate() + "）",
-                holding.getId());
-        log.info("持仓批次已撤销 id={} key={}", holding.getId(), holding.getVarietyKey());
+        // 撤销的是一笔买入，删掉原始买入留痕再回放，否则重放会把它又算回来
+        HoldingChange origin = buyChangeOf(holding.getId());
+        ThrowUtils.throwIf(origin == null, HttpsCodeEnum.PARAMS_ERROR,
+                "这一批次是早期录入、没有对应的买入留痕，无法安全撤销；请改用「更正」把份额改小");
+        holdingChangeMapper.deleteById(origin.getId());
+        // 只有账本与页面对得上才整只重放，老基金退回逻辑删除单批
+        if (!ledgerReplayer.rebuildIfConsistent(holding.getVarietyKey())) {
+            holdingMapper.deleteById(holding.getId());
+        }
+        log.info("持仓批次已撤销 id={} key={} 留痕={}", holding.getId(), holding.getVarietyKey(),
+                origin.getId());
         return true;
     }
 
@@ -519,6 +896,10 @@ public class HoldingServiceImpl implements HoldingService {
                 "更正卖出记录 " + change.getId() + "：日期 " + oldDate + " → " + change.getOpenDate()
                         + "，净值 " + plain(oldPrice) + " → " + plain(change.getUnitPrice()),
                 null, change.getBeforeShares());
+        // 卖出日改了，先进先出扣到哪一批也会变，整只基金按日期重放一遍
+        if (request.getTradeDate() != null) {
+            ledgerReplayer.rebuildIfConsistent(change.getVarietyKey());
+        }
         log.info("卖出记录已更正 id={} key={}", change.getId(), change.getVarietyKey());
         return true;
     }
@@ -583,15 +964,19 @@ public class HoldingServiceImpl implements HoldingService {
                 "卖出记录不支持直接删除；请到「改批次」里撤销对应批次，或先撤掉后续卖出再改");
 
         if (change.getHoldingId() != null) {
-            // 逻辑删除批次；批次已卖出时同样拒绝，保证份额账目自洽
+            // 买入对应一个批次，删掉留痕后按日期重放，批次自然一起消失
             Holding holding = holdingMapper.selectOneById(change.getHoldingId());
             if (holding != null) {
                 ThrowUtils.throwIf(soldShares(holding).signum() > 0, HttpsCodeEnum.PARAMS_ERROR,
                         "该买入已被卖出扣减过，不能删除；请先撤掉后续卖出");
-                holdingMapper.deleteById(holding.getId());
             }
         }
         holdingChangeMapper.deleteById(change.getId());
+        // 对得上的账本整只重放；老基金退回按主键删掉对应批次
+        if (!ledgerReplayer.rebuildIfConsistent(change.getVarietyKey())
+                && change.getHoldingId() != null) {
+            holdingMapper.deleteById(change.getHoldingId());
+        }
         log.info("变动记录已删除 id={} key={} 类型={}", change.getId(), change.getVarietyKey(),
                 change.getChangeType());
         return true;

@@ -6,8 +6,6 @@ import com.lilac.domain.dto.holding.HoldingImportRow;
 import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.entity.Variety;
 import com.lilac.domain.vo.HoldingImportResultVO;
-import com.lilac.domain.vo.HoldingSummaryVO;
-import com.lilac.domain.vo.HoldingVO;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import com.lilac.mapper.VarietyMapper;
@@ -20,21 +18,23 @@ import com.mybatisflex.core.query.QueryWrapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * 账单批量导入实现，整批在同一事务内按成交日回放，任一行失败整批回滚
+ * 账单批量导入实现，按基金分组各走一个事务，某只基金的数据不合只跳过它自己
  */
 @Slf4j
 @Service
@@ -48,6 +48,11 @@ public class HoldingImportServiceImpl implements HoldingImportService {
             "CONVERT_IN", 0,
             "CONVERT", 1,
             "SELL", 1);
+
+    /**
+     * 转换转入侧的留痕后缀，配对两侧时用
+     */
+    private static final String CONVERT_IN_SUFFIX = "#IN";
 
     @Resource
     private HoldingService holdingService;
@@ -65,12 +70,7 @@ public class HoldingImportServiceImpl implements HoldingImportService {
     private FundNetWorthService fundNetWorthService;
 
     /**
-     * 整批导入，按成交日与动作类型重排后逐行回放
-     *
-     * <p>不开事务方法级注解：内部调用的 buy / sell 各自带事务，一旦某行抛异常，
-     * 内层事务会被标记 rollback-only，外层捕获后仍会在提交时抛
-     * UnexpectedRollbackException，把真实原因盖掉。这里改为整批走一个
-     * TransactionTemplate 包裹，失败时显式回滚并把原因带出去。</p>
+     * 整批导入：先按基金分组，每组一个事务，失败只跳过该组，其余照常写入
      *
      * @param request 批量导入请求
      * @return 导入结果
@@ -81,28 +81,87 @@ public class HoldingImportServiceImpl implements HoldingImportService {
                 HttpsCodeEnum.PARAMS_ERROR, "没有可导入的行");
         // 先把这批涉及但没有净值的基金补拉一遍，再进事务
         preloadNetWorth(request.getRows());
-        // 用一个可写的持有者把失败原因带出事务回调，避免靠异常传递导致回滚信息被覆盖
-        FailureHolder failure = new FailureHolder();
-        HoldingImportResultVO vo = transactionTemplate.execute(status -> {
-            HoldingImportResultVO result = doImport(request, status, failure);
-            return result;
-        });
-        return vo == null ? failure.toResult() : vo;
+        List<HoldingImportRow> rows = sortForReplay(request.getRows());
+        Map<String, String> nameByKey = varietyNames(rows);
+        // 行对象本身带 equals，按引用记账才能区分内容相同的两行
+        Map<HoldingImportRow, String> failureByRow = new IdentityHashMap<>();
+        Set<HoldingImportRow> written = Collections.newSetFromMap(new IdentityHashMap<HoldingImportRow, Boolean>());
+        List<String> skippedFunds = new ArrayList<>();
+        int imported = 0;
+        for (List<HoldingImportRow> unit : groupByFund(rows)) {
+            String label = labelOf(unit, nameByKey);
+            String failure;
+            try {
+                failure = transactionTemplate.execute(status -> applyUnit(unit));
+            } catch (RuntimeException e) {
+                // 这一组的写入已整体回滚，只跳过它自己，其他基金继续
+                log.warn("账单导入第 {} 只基金回滚：{}", label, e.getMessage(), e);
+                failure = reasonOf(e);
+            }
+            if (failure == null) {
+                imported += unit.size();
+                written.addAll(unit);
+                continue;
+            }
+            skippedFunds.add(label);
+            for (HoldingImportRow row : unit) {
+                failureByRow.put(row, failure);
+            }
+        }
+        List<HoldingImportResultVO.Row> results = new ArrayList<>();
+        for (HoldingImportRow row : rows) {
+            results.add(written.contains(row) ? successRow(row, nameByKey)
+                    : failureRow(row, nameByKey, failureByRow.getOrDefault(row, "本组未写入")));
+        }
+        HoldingImportResultVO vo = new HoldingImportResultVO();
+        vo.setImportedCount(imported);
+        vo.setSkippedCount(results.size() - imported);
+        vo.setRows(results);
+        vo.setNote(noteOf(imported, skippedFunds));
+        log.info("账单批量导入完成，写入 {} 行，跳过基金 {}", imported, skippedFunds);
+        return vo;
+    }
+
+    /**
+     * 拼整体说明：成功的条数与被跳过的那几只基金及原因都要讲清楚
+     *
+     * @param imported     写入条数
+     * @param skippedFunds 被跳过的基金名
+     * @return 说明
+     */
+    private String noteOf(int imported, List<String> skippedFunds) {
+        if (skippedFunds.isEmpty()) {
+            return "已导入 " + imported + " 条，整批全部写入";
+        }
+        if (imported == 0) {
+            return "没有可写入的基金，以下基金因数据不合被跳过：" + String.join("、", skippedFunds);
+        }
+        return "已导入 " + imported + " 条；以下基金因数据不合被跳过（其余基金已正常写入）："
+                + String.join("、", skippedFunds);
+    }
+
+    /**
+     * 跑完一组基金的写入，首个失败的行抛出异常让本组回滚
+     *
+     * @param unit 同一只基金（或一对转换基金）的全部行
+     * @return 失败原因，全部写入时返回 null
+     */
+    private String applyUnit(List<HoldingImportRow> unit) {
+        for (HoldingImportRow row : unit) {
+            apply(row);
+        }
+        return null;
     }
 
     /**
      * 事务外预热净值：导入按金额折算份额依赖它，而净值此前只在加持仓时才拉
-     *
-     * <p>必须放在事务外：拉取是慢操作且失败不该让整批回滚；放在事务内还会被
-     * 回滚信息污染。判据是「这批里最早的成交日早于库里已有的最早净值」——
-     * 完全没有数据的基金也算命中，只补它们，已经够用的不重复打上游。</p>
      *
      * @param rows 待导入行
      */
     private void preloadNetWorth(List<HoldingImportRow> rows) {
         Map<String, LocalDate> earliestByCode = new HashMap<>();
         for (HoldingImportRow row : rows) {
-            if (row.getTradeDate() == null) {
+            if (row.getTradeDate() == null || row.getVarietyKey() == null) {
                 continue;
             }
             Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
@@ -112,15 +171,17 @@ public class HoldingImportServiceImpl implements HoldingImportService {
             }
             String code = variety.getVarietyCode();
             LocalDate current = earliestByCode.get(code);
-            if (current == null || row.getTradeDate().isBefore(current)) {
-                earliestByCode.put(code, row.getTradeDate());
+            // 卖出要反解成交净值日，多看几天；买入只需覆盖建仓日
+            LocalDate from = "SELL".equalsIgnoreCase(row.getAction()) ? row.getTradeDate().minusDays(10)
+                    : row.getTradeDate();
+            if (current == null || from.isBefore(current)) {
+                earliestByCode.put(code, from);
             }
         }
         for (Map.Entry<String, LocalDate> entry : earliestByCode.entrySet()) {
             String code = entry.getKey();
             LocalDate needFrom = entry.getValue();
             LocalDate haveFrom = fundNetWorthService.earliestDate(code);
-            // 库里已有更早的净值就不必再拉
             if (haveFrom != null && !haveFrom.isAfter(needFrom)) {
                 continue;
             }
@@ -135,84 +196,144 @@ public class HoldingImportServiceImpl implements HoldingImportService {
     }
 
     /**
-     * 在一个事务内逐行回放，失败时标记回滚并把原因写进持有者
+     * 按基金把行分组，转换的转出与转入两侧算作同一组，一起成功或一起跳过
      *
-     * @param request 批量导入请求
-     * @param status  事务状态，用于显式标记回滚
-     * @param failure 失败信息持有者
-     * @return 导入结果
+     * @param rows 已排序的行
+     * @return 分组结果，组内保持排序后的顺序
      */
-    private HoldingImportResultVO doImport(HoldingImportRequest request,
-                                           TransactionStatus status, FailureHolder failure) {
-        List<HoldingImportRow> rows = sortForReplay(request.getRows());
-        Map<String, String> nameByKey = varietyNames(rows);
-
-        List<HoldingImportResultVO.Row> results = new ArrayList<>();
-        int imported = 0;
+    private List<List<HoldingImportRow>> groupByFund(List<HoldingImportRow> rows) {
+        // 转换两侧是同一笔操作的两半，任一侧失败整笔都不可信，必须并成一组
+        Map<String, String> parent = new HashMap<>();
+        Map<String, String> convertPair = new HashMap<>();
         for (HoldingImportRow row : rows) {
-            HoldingImportResultVO.Row item = new HoldingImportResultVO.Row();
-            item.setSeq(row.getSeq());
-            item.setVarietyName(nameByKey.get(row.getVarietyKey()));
-            try {
-                apply(row);
-                item.setSuccess(Boolean.TRUE);
-                imported++;
-            } catch (RuntimeException e) {
-                // 显式标记回滚，并把可读原因带出事务回调
-                status.setRollbackOnly();
-                item.setSuccess(Boolean.FALSE);
-                item.setMessage(reasonOf(e));
-                results.add(item);
-                failure.fill(results, item.getMessage());
-                log.warn("账单批量导入在第 {} 行中断：{}", results.size(), e.getMessage(), e);
-                return failure.toResult();
+            if (row.getVarietyKey() == null) {
+                continue;
             }
-            results.add(item);
+            parent.putIfAbsent(row.getVarietyKey(), row.getVarietyKey());
         }
-
-        HoldingImportResultVO vo = new HoldingImportResultVO();
-        vo.setImportedCount(imported);
-        vo.setSkippedCount(0);
-        vo.setRows(results);
-        vo.setNote("已导入 " + imported + " 条，整批在一个事务内完成");
-        log.info("账单批量导入完成，共 {} 行", imported);
-        return vo;
+        for (HoldingImportRow row : rows) {
+            String action = row.getAction() == null ? "" : row.getAction().toUpperCase();
+            if (!"CONVERT".equals(action) && !"CONVERT_IN".equals(action)) {
+                continue;
+            }
+            String base = baseTradeNo(row.getTradeNo());
+            if (base == null || base.isBlank() || row.getVarietyKey() == null) {
+                continue;
+            }
+            String other = convertPair.get(base);
+            if (other == null) {
+                convertPair.put(base, row.getVarietyKey());
+                continue;
+            }
+            union(parent, other, row.getVarietyKey());
+        }
+        Map<String, List<HoldingImportRow>> grouped = new LinkedHashMap<>();
+        for (HoldingImportRow row : rows) {
+            String key = row.getVarietyKey() == null ? "?" + row.getSeq() : find(parent, row.getVarietyKey());
+            grouped.computeIfAbsent(key, item -> new ArrayList<>()).add(row);
+        }
+        return new ArrayList<>(grouped.values());
     }
 
     /**
-     * 失败信息持有者，把事务回调里的失败结果传出来
+     * 取交易号的主体，去掉转换转入侧的 #IN 后缀
+     *
+     * @param tradeNo 交易号
+     * @return 主体交易号
      */
-    private static final class FailureHolder {
-
-        private List<HoldingImportResultVO.Row> rows;
-
-        private String message;
-
-        /**
-         * 记录失败行与原因
-         *
-         * @param rows    已处理的行
-         * @param message 失败原因
-         */
-        void fill(List<HoldingImportResultVO.Row> rows, String message) {
-            this.rows = rows;
-            this.message = message;
+    private String baseTradeNo(String tradeNo) {
+        if (tradeNo == null) {
+            return "";
         }
+        int index = tradeNo.indexOf(CONVERT_IN_SUFFIX);
+        return index > 0 ? tradeNo.substring(0, index) : tradeNo.strip();
+    }
 
-        /**
-         * 转成失败结果
-         *
-         * @return 导入结果
-         */
-        HoldingImportResultVO toResult() {
-            HoldingImportResultVO vo = new HoldingImportResultVO();
-            vo.setImportedCount(0);
-            vo.setSkippedCount(0);
-            vo.setRows(rows == null ? List.of() : rows);
-            vo.setNote(message == null ? "整批未写入"
-                    : "第 " + rows.size() + " 行失败，整批未写入：" + message);
-            return vo;
+    /**
+     * 并查集查找根，带路径压缩
+     *
+     * @param parent 父指针表
+     * @param key    键
+     * @return 根
+     */
+    private String find(Map<String, String> parent, String key) {
+        String root = key;
+        while (parent.containsKey(root) && !parent.get(root).equals(root)) {
+            root = parent.get(root);
         }
+        String cursor = key;
+        while (parent.containsKey(cursor) && !cursor.equals(root)) {
+            String next = parent.get(cursor);
+            parent.put(cursor, root);
+            cursor = next;
+        }
+        return root;
+    }
+
+    /**
+     * 合并两个品种所在的分组
+     *
+     * @param parent 父指针表
+     * @param left   品种一
+     * @param right  品种二
+     */
+    private void union(Map<String, String> parent, String left, String right) {
+        String leftRoot = find(parent, left);
+        String rightRoot = find(parent, right);
+        if (!leftRoot.equals(rightRoot)) {
+            parent.put(rightRoot, leftRoot);
+        }
+    }
+
+    /**
+     * 取一组基金的展示名，多只时用「A → B」表示一次转换
+     *
+     * @param unit      一组行
+     * @param nameByKey 品种主键到名称
+     * @return 展示名
+     */
+    private String labelOf(List<HoldingImportRow> unit, Map<String, String> nameByKey) {
+        Set<String> names = new LinkedHashSet<>();
+        for (HoldingImportRow row : unit) {
+            String name = nameByKey.get(row.getVarietyKey());
+            names.add(name == null ? "未识别基金" : name);
+        }
+        return String.join(" → ", names);
+    }
+
+    /**
+     * 造一行成功结果
+     *
+     * @param row       导入行
+     * @param nameByKey 品种主键到名称
+     * @return 结果行
+     */
+    private HoldingImportResultVO.Row successRow(HoldingImportRow row, Map<String, String> nameByKey) {
+        HoldingImportResultVO.Row item = new HoldingImportResultVO.Row();
+        item.setSeq(row.getSeq());
+        item.setVarietyName(nameByKey.get(row.getVarietyKey()));
+        item.setSuccess(Boolean.TRUE);
+        item.setShares(row.getShares());
+        item.setUnitPrice(row.getUnitPrice());
+        return item;
+    }
+
+    /**
+     * 造一行失败结果，原因只在该行上说明
+     *
+     * @param row       导入行
+     * @param nameByKey 品种主键到名称
+     * @param message   失败原因
+     * @return 结果行
+     */
+    private HoldingImportResultVO.Row failureRow(HoldingImportRow row, Map<String, String> nameByKey,
+                                                 String message) {
+        HoldingImportResultVO.Row item = new HoldingImportResultVO.Row();
+        item.setSeq(row.getSeq());
+        item.setVarietyName(nameByKey.get(row.getVarietyKey()));
+        item.setSuccess(Boolean.FALSE);
+        item.setMessage(message);
+        return item;
     }
 
     /**
@@ -225,7 +346,6 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         if (e instanceof BusinessException) {
             return e.getMessage();
         }
-        // 数据库层异常往往只抛出很技术的描述，补一句人能照做的建议
         String raw = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
         if (raw.contains("Data too long")) {
             return "备注或字段超出数据库列宽，请把该笔的备注缩短后重试";
@@ -273,11 +393,7 @@ public class HoldingImportServiceImpl implements HoldingImportService {
     }
 
     /**
-     * 卖出：优先按金额反算份额，反算结果超出持有时按清仓处理
-     *
-     * <p>支付宝的卖出只有到账金额，真实份额在「记录详情」里。按金额 ÷ 当日净值反算时，
-     * 净值日一旦差一天（15 点后下单会顺延），份额就会差出零点几份，表现为「卖出超过持有」。
-     * 这类差额绝大多数是清仓卖出，所以差额在 1% 以内时直接按清仓处理。</p>
+     * 卖出：按份额或金额卖出，按金额时由服务端反解成交净值日
      *
      * @param row 单行请求
      */
@@ -287,96 +403,19 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         request.setTradeDate(row.getTradeDate());
         request.setTradeNo(row.getTradeNo());
         request.setNote(row.getNote());
+        // 账单反算的份额天然带舍入，允许小幅超出按可卖份额计
+        request.setTolerateShortfall(Boolean.TRUE);
         if (row.getShares() != null && row.getShares().signum() > 0) {
             request.setShares(row.getShares());
             request.setUnitPrice(row.getUnitPrice());
-            holdingService.sell(request);
-            return;
-        }
-        try {
+        } else {
             request.setAmount(row.getAmount());
-            holdingService.sell(request);
-        } catch (BusinessException e) {
-            // 份额反算超出持有：差额小说明是净值日差一天造成的，按清仓重试
-            if (!isOversell(e.getMessage())) {
-                throw e;
-            }
-            BigDecimal held = heldShares(row.getVarietyKey(), row.getTradeDate());
-            BigDecimal needed = row.getAmount() == null || row.getUnitPrice() == null
-                    ? null : roughShares(row.getAmount(), row.getVarietyKey(), row.getTradeDate());
-            // 只有差额在 1% 以内才按清仓处理，真实超卖要报出来让人查
-            if (held.signum() <= 0 || needed == null
-                    || needed.subtract(held).compareTo(held.multiply(new BigDecimal("0.01"))) > 0) {
-                throw e;
-            }
-            request.setAmount(null);
-            request.setShares(null);
-            request.setClearAll(Boolean.TRUE);
-            request.setNote((row.getNote() == null ? "" : row.getNote() + "；")
-                    + "按金额反算的份额超过持有，已按清仓处理");
-            holdingService.sell(request);
         }
-    }
-
-    /**
-     * 取某品种在指定日期之前已建仓的份额合计
-     *
-     * @param varietyKey 品种主键
-     * @param tradeDate  成交日
-     * @return 份额合计
-     */
-    private BigDecimal heldShares(String varietyKey, LocalDate tradeDate) {
-        HoldingSummaryVO summary = holdingService.summaryOf(varietyKey);
-        return summary == null || summary.getTotalShares() == null
-                ? BigDecimal.ZERO : summary.getTotalShares();
-    }
-
-    /**
-     * 估算按金额反算出的份额，用于判断超额幅度
-     *
-     * @param amount     金额
-     * @param varietyKey 品种主键
-     * @param tradeDate  成交日
-     * @return 估算份额，取不到净值时返回 null
-     */
-    private BigDecimal roughShares(BigDecimal amount, String varietyKey, LocalDate tradeDate) {
-        Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
-                .eq(Variety::getVarietyKey, varietyKey));
-        if (variety == null || variety.getVarietyCode() == null) {
-            return null;
-        }
-        java.util.List<com.lilac.adapter.model.FundNetWorthPoint> points =
-                fundNetWorthService.listRange(variety.getVarietyCode(),
-                        tradeDate.minusDays(15), tradeDate);
-        if (points.isEmpty()) {
-            return null;
-        }
-        BigDecimal nav = points.get(points.size() - 1).getUnitNetWorth();
-        if (nav == null || nav.signum() <= 0) {
-            return null;
-        }
-        return amount.divide(nav, 2, java.math.RoundingMode.HALF_UP);
-    }
-
-    /**
-     * 判断异常是否为「份额反算超出持有」
-     *
-     * @param message 异常文案
-     * @return 是则返回 true
-     */
-    private boolean isOversell(String message) {
-        if (message == null) {
-            return false;
-        }
-        return message.contains("卖出份额超过当前持有")
-                || message.contains("份已建仓，请核对卖出日期或份额");
+        holdingService.sell(request);
     }
 
     /**
      * 转换转出：转出所得取「账单金额 + 找零 + 手续费」，按转出净值反算份额
-     *
-     * <p>账单里的转换金额是<strong>转入金额</strong>，不是转出所得。转出侧要加回退回余额宝的
-     * 找零与赎回费，否则反推的份额会偏小。传了 transferOutAmount 就直接用它。</p>
      *
      * @param row 单行请求
      */
@@ -386,6 +425,7 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         request.setTradeDate(row.getTradeDate());
         request.setTradeNo(row.getTradeNo());
         request.setNote(row.getNote() == null ? "转换转出" : row.getNote());
+        request.setTolerateShortfall(Boolean.TRUE);
         if (row.getShares() != null && row.getShares().signum() > 0) {
             request.setShares(row.getShares());
             request.setUnitPrice(row.getUnitPrice());
@@ -408,7 +448,7 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         List<HoldingImportRow> sorted = new ArrayList<>(rows);
         sorted.sort(Comparator
                 .comparing((HoldingImportRow row) -> row.getTradeDate() == null
-                        ? java.time.LocalDate.MAX : row.getTradeDate())
+                        ? LocalDate.MAX : row.getTradeDate())
                 .thenComparing(row -> ACTION_ORDER.getOrDefault(
                         row.getAction() == null ? "" : row.getAction().toUpperCase(), 2))
                 .thenComparing(row -> row.getSeq() == null ? Integer.MAX_VALUE : row.getSeq()));

@@ -11,6 +11,7 @@ import com.lilac.domain.entity.FundCatalog;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
 import com.lilac.enums.AlipayAction;
+import com.lilac.enums.DividendMethod;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
 import com.lilac.mapper.HoldingChangeMapper;
@@ -118,9 +119,84 @@ public class AlipayImportServiceImpl implements AlipayImportService {
             result.add(row);
         }
         markOrphans(result);
+        markLedgerWarnings(result);
         log.info("账单 {} 解析出 {} 条记录，去重抵消后剩 {} 条待确认", fileName, rows.size(),
                 result.size());
         return result;
+    }
+
+    /**
+     * 标记账目风险：卖出金额大于买入金额、分红再投没留记录，这两类会让份额对不上
+     *
+     * <p>账单只有金额没有份额，卖出金额比买入还多只能说明中间有转账或分红再投没记进来。
+     * 这不是导入能自动修的，必须在导入前提示使用者先补那一笔。</p>
+     *
+     * @param rows 待确认行
+     */
+    private void markLedgerWarnings(List<AlipayImportRow> rows) {
+        Map<String, BigDecimal> inAmount = new LinkedHashMap<>();
+        Map<String, BigDecimal> outAmount = new LinkedHashMap<>();
+        for (AlipayImportRow row : rows) {
+            if (row.getVarietyKey() == null || row.getAmount() == null) {
+                continue;
+            }
+            if (AlipayAction.BUY.name().equals(row.getAction())
+                    || AlipayAction.CONVERT_IN.name().equals(row.getAction())) {
+                inAmount.merge(row.getVarietyKey(), row.getAmount(), BigDecimal::add);
+            }
+            if (AlipayAction.SELL.name().equals(row.getAction())
+                    || AlipayAction.CONVERT.name().equals(row.getAction())) {
+                outAmount.merge(row.getVarietyKey(), amountOutOf(row), BigDecimal::add);
+            }
+        }
+        for (AlipayImportRow row : rows) {
+            if (row.getVarietyKey() == null) {
+                continue;
+            }
+            BigDecimal in = inAmount.getOrDefault(row.getVarietyKey(), BigDecimal.ZERO);
+            BigDecimal out = outAmount.getOrDefault(row.getVarietyKey(), BigDecimal.ZERO);
+            // 卖出远大于买入时只在该基金的卖出行上提示一次
+            if (out.compareTo(in) > 0 && AlipayAction.SELL.name().equals(row.getAction())) {
+                row.setLedgerWarning("这批账单里该基金累计卖出 " + plain(out) + " 元，大于累计买入 "
+                        + plain(in) + " 元：" + "中间有转换转入或红利再投没记进来。"
+                        + "请先在持仓页补录那一笔，否则这里的卖出会因为份额不够而整只基金被跳过");
+                continue;
+            }
+            if (reinvestRisk(row)) {
+                row.setLedgerWarning("该基金是红利再投，除息日会多出份额而账单里没有这一笔。"
+                        + "若这笔卖出提示份额不足，请先按支付宝「记录详情」的份额补录分红再投");
+            }
+        }
+    }
+
+    /**
+     * 取卖出侧实际动用的金额，转换转出按转出所得计
+     *
+     * @param row 待确认行
+     * @return 金额
+     */
+    private BigDecimal amountOutOf(AlipayImportRow row) {
+        BigDecimal outgoing = row.getTransferOutAmount();
+        if (AlipayAction.CONVERT.name().equals(row.getAction()) && outgoing != null) {
+            return outgoing;
+        }
+        return row.getAmount() == null ? BigDecimal.ZERO : row.getAmount();
+    }
+
+    /**
+     * 判断该行是否落在「红利再投但账单无对应记录」的风险上
+     *
+     * @param row 待确认行
+     * @return 有风险返回 true
+     */
+    private boolean reinvestRisk(AlipayImportRow row) {
+        if (!AlipayAction.SELL.name().equals(row.getAction())
+                && !AlipayAction.CONVERT.name().equals(row.getAction())) {
+            return false;
+        }
+        Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(Variety::getVarietyKey, row.getVarietyKey()));
+        return variety != null && variety.getDividendMethod() == DividendMethod.REINVEST;
     }
 
     /**
