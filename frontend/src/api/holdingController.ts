@@ -109,6 +109,21 @@ export async function convert(body: API.HoldingConvertRequest, options?: { [key:
   })
 }
 
+/** 账单批量导入，整批在一个事务内按成交日回放，任一行失败整批回滚 POST /api/holding/import */
+export async function importBatch(
+  body: API.HoldingImportRequest,
+  options?: { [key: string]: any },
+) {
+  return request<API.ResultHoldingImportResultVO>('/api/holding/import', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    data: body,
+    ...(options || {}),
+  })
+}
+
 /** 统一查询持仓，各条件为空时不过滤 POST /api/holding/list */
 export async function list(body: API.HoldingQueryRequest, options?: { [key: string]: any }) {
   return request<API.ResultListHoldingVO>('/api/holding/list', {

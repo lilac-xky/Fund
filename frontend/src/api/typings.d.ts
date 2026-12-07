@@ -14,6 +14,14 @@ declare namespace API {
     fundCode?: string
     /** 匹配到的品种业务主键，需先注册才能落库 */
     varietyKey?: string
+    /** 匹配到的品种名称，用于让使用者确认「识别出来的是哪一只」 */
+    varietyName?: string
+    /** 匹配到的品种类型，一并展示给人核对 */
+    varietyType?: string
+    /** 是否已经确认过身份：已注册且 confirmed 为真 */
+    identityConfirmed?: boolean
+    /** 该行是否需要使用者先确认身份才能导入 */
+    needsIdentity?: boolean
     /** 匹配候选，多个时由人工选 */
     candidates?: Candidate[]
     /** 转换行的转入基金名称 */
@@ -24,18 +32,34 @@ declare namespace API {
     amount?: number
     /** 转换行退回余额宝的找零金额，元 */
     refundAmount?: number
+    /** 转换转出手续费，元；账单没有这一列，需人工补填才能算准份额 */
+    feeAmount?: number
+    /** 转换转入金额，等于账单金额；转入份额按它除以转入净值折算 */
+    transferInAmount?: number
     /** 转换转出所得合计，等于账单金额加找零，元 */
     transferOutAmount?: number
-    /** 下单时间 */
-    orderTime?: string
+    /** 转出侧成交净值日，按 15 点口径与交易日历换算 */
+    transferOutDate?: string
+    /** 转入侧成交净值日，比转出侧晚一个交易日 */
+    transferInDate?: string
     /** 按 15 点口径换算的净值确认日 */
     confirmDate?: string
+    /** 下单日，取交易号前 8 位 */
+    orderDate?: string
+    /** 下单时间 */
+    orderTime?: string
     /** 该行状态：可导入 / 待补信息 / 已存在 / 已抵消 */
     status?: string
     /** 状态说明，直接展示给使用者 */
     reason?: string
     /** 是否默认为勾选状态 */
     selectable?: boolean
+    /** 商品名形态是否被识别，false 时该行只是留档，不能导入 */
+    formRecognized?: boolean
+    /** 该笔是否只有转入侧、没有转出侧，需要人工补一笔转出 */
+    orphanTransfer?: boolean
+    /** 是否可以免人工确认：名称唯一命中已注册品种，且金额能整除当日净值到分 */
+    autoConfirmed?: boolean
   }
 
   type AuthStatusVO = {
@@ -974,6 +998,32 @@ declare namespace API {
     costMs?: number
   }
 
+  type FundCodeResolveRequest = {
+    /** 账单里的基金名称，仅用于回显「我要对的是哪一只」 */
+    fundName?: string
+    /** 使用者手工输入的 6 位基金代码 */
+    fundCode?: string
+    /** 手填的品种类型，留空时由后端按代码推断 */
+    varietyType?: string
+  }
+
+  type FundCodeResolveVO = {
+    /** 6 位代码 */
+    fundCode?: string
+    /** 查到的基金名称，查不到时为空 */
+    fundName?: string
+    /** 基金类型，全集未收录时为空 */
+    fundType?: string
+    /** 是否查到 */
+    found?: boolean
+    /** 该代码是否已注册成品种 */
+    registered?: boolean
+    /** 已注册时的品种业务主键 */
+    varietyKey?: string
+    /** 提示语，说明「名字以账单为准、这里只是让你核对」 */
+    note?: string
+  }
+
   type FundConfirmRequest = {
     /** 6 位代码 */
     code?: string
@@ -1392,6 +1442,47 @@ declare namespace API {
     amount?: number
   }
 
+  type HoldingImportRequest = {
+    /** 待导入的行，服务端会按成交日重新排序，不依赖前端顺序 */
+    rows?: HoldingImportRow[]
+  }
+
+  type HoldingImportResultVO = {
+    /** 实际写入的条数 */
+    importedCount?: number
+    /** 跳过的条数，交易号已在库里 */
+    skippedCount?: number
+    /** 逐行结果 */
+    rows?: Row[]
+    /** 整体说明 */
+    note?: string
+  }
+
+  type HoldingImportRow = {
+    /** 行内序号，与预览时的一致，回传给前端定位失败行 */
+    seq?: number
+    /** 品种业务主键，导入前必须已注册 */
+    varietyKey?: string
+    /** 动作：BUY / SELL / CONVERT / CONVERT_IN */
+    action?: string
+    /** 金额，元；买入与转换转入按它折算份额，卖出与转换转出按它反算份额 */
+    amount?: number
+    /** 份额，手填时优先用它；转换转出侧可用 transferOutAmount 代替 */
+    shares?: number
+    /** 成交净值日，买入是建仓日、卖出是业务日 */
+    tradeDate?: string
+    /** 成交净值，缺省时按 tradeDate 当日或之前最近净值折算 */
+    unitPrice?: number
+    /** 转换转出所得，等于账单金额加找零加手续费；只有 CONVERT 行需要 */
+    transferOutAmount?: number
+    /** 赎回费，元；账单没有这一列，留空按 0 处理 */
+    feeAmount?: number
+    /** 来源交易号，用于跨次导入去重 */
+    tradeNo?: string
+    /** 备注，写明该行的来历 */
+    note?: string
+  }
+
   type HoldingItemVO = {
     /** 证券代码 */
     code?: string
@@ -1442,6 +1533,8 @@ declare namespace API {
     tradeNo?: string
     /** 备注，账单导入的转换转出侧用它写明「由转换产生」，手工卖出留空 */
     note?: string
+    /** 是否清空该品种全部剩余份额，账单标注「清仓」时用它，差额不足一份也一并卖掉 */
+    clearAll?: boolean
   }
 
   type HoldingSummaryVO = {
@@ -2292,6 +2385,12 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     data?: FundCatalogSyncVO
   }
 
+  type ResultFundCodeResolveVO = {
+    code?: number
+    msg?: string
+    data?: FundCodeResolveVO
+  }
+
   type ResultFundDisambiguateVO = {
     code?: number
     msg?: string
@@ -2327,6 +2426,12 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     code?: number
     msg?: string
     data?: HoldingConvertVO
+  }
+
+  type ResultHoldingImportResultVO = {
+    code?: number
+    msg?: string
+    data?: HoldingImportResultVO
   }
 
   type ResultHoldingOverviewVO = {
@@ -2627,6 +2732,21 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     notes?: string[]
     /** 报告留存路径，写入失败时为 null */
     savedPath?: string
+  }
+
+  type Row = {
+    /** 行内序号 */
+    seq?: number
+    /** 品种名称，便于直接看懂是哪只 */
+    varietyName?: string
+    /** 是否成功 */
+    success?: boolean
+    /** 实际成交份额 */
+    shares?: number
+    /** 实际成交净值 */
+    unitPrice?: number
+    /** 失败原因，成功时为空 */
+    message?: string
   }
 
   type ScreenshotCheckVO = {
