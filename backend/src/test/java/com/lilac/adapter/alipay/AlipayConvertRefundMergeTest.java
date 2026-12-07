@@ -1,7 +1,5 @@
 package com.lilac.adapter.alipay;
 
-import com.lilac.domain.entity.FundCatalog;
-import com.lilac.domain.entity.Variety;
 import com.lilac.mapper.HoldingChangeMapper;
 import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.FundCatalogService;
@@ -11,9 +9,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -24,7 +22,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * 转换找零回归：退款是净值差异的找零，转换必须保留且金额扣掉找零
+ * 转换找零与手续费的回归：转出金额必须同时含找零与赎回费
  */
 class AlipayConvertRefundMergeTest {
 
@@ -52,15 +50,30 @@ class AlipayConvertRefundMergeTest {
     }
 
     /**
+     * 汇总全部真实账单的待确认行
+     *
+     * @return 待确认行
+     */
+    private List<AlipayImportRow> previewAll() throws Exception {
+        List<AlipayImportRow> rows = new ArrayList<>();
+        try (var stream = Files.list(Path.of("..", "data", "alipay"))) {
+            for (Path bill : stream
+                    .filter(path -> path.getFileName().toString().startsWith("alipay_record_"))
+                    .sorted().toList()) {
+                rows.addAll(service.preview(Files.readAllBytes(bill),
+                        bill.getFileName().toString()));
+            }
+        }
+        return rows;
+    }
+
     /**
-     * 账单里转换行的金额已是扣完差异的净额，退款行只走到账侧流水，按组抵消后转换保留原额
+     * 账单里转换行的金额已是扣完差异的净额，退款行按组抵消后转换保留原额
      */
     @Test
     @DisplayName("转换保留账单净额，退款行不出现")
     void convertKeepsBillNetAmount() throws Exception {
-        List<AlipayImportRow> rows = service.preview(
-                Files.readAllBytes(Path.of("..", "data", "alipay",
-                        "alipay_record_20261101_1642_1.csv")), "real.csv");
+        List<AlipayImportRow> rows = previewAll();
 
         // 8-10 华商→金信民兴：账单金额 18.80 已是净额，不得再减 0.84
         AlipayImportRow convert = rows.stream()
@@ -86,27 +99,45 @@ class AlipayConvertRefundMergeTest {
     }
 
     /**
-     * 造一条已注册品种，供其他用例复用
-     *
-     * @param key  业务主键
-     * @param code 代码
-     * @param name 名称
-     * @return 品种
+     * 转出金额 = 账单金额 + 找零，二者都体现在 transferOutAmount 上
      */
-    private Variety variety(String key, String code, String name) {
-        Variety variety = new Variety();
-        variety.setVarietyKey(key);
-        variety.setVarietyCode(code);
-        variety.setVarietyName(name);
-        return variety;
+    @Test
+    @DisplayName("转出金额含找零")
+    void transferOutAmountIncludesRefund() throws Exception {
+        List<AlipayImportRow> rows = previewAll();
+
+        AlipayImportRow convert = rows.stream()
+                .filter(row -> "CONVERT".equals(row.getAction())
+                        && "华商均衡成长混合C".equals(row.getFundName())
+                        && row.getTradeNo() != null && row.getTradeNo().startsWith("20260810"))
+                .findFirst()
+                .orElseThrow();
+
+        assertThat(convert.getRefundAmount()).isEqualByComparingTo("0.84");
+        assertThat(convert.getTransferOutAmount()).isEqualByComparingTo("19.64");
+        // 说明里必须写清楚找零与手续费口径，缺手续费时要提示去核对
+        assertThat(convert.getReason()).contains("找零");
+        assertThat(convert.getReason()).contains("手续费");
     }
 
     /**
-     * 防止未使用告警的占位
-     *
-     * @return 空
+     * 转换说明里必须同时给出转出与转入两个净值日
      */
-    private FundCatalog unused() {
-        return new FundCatalog();
+    @Test
+    @DisplayName("转换说明给出两侧净值日")
+    void convertReasonShowsBothDates() throws Exception {
+        List<AlipayImportRow> rows = previewAll();
+
+        AlipayImportRow convert = rows.stream()
+                .filter(row -> "CONVERT".equals(row.getAction())
+                        && row.getTradeNo() != null
+                        && row.getTradeNo().startsWith("20260806001080070004880079955881"))
+                .findFirst()
+                .orElseThrow();
+
+        assertThat(convert.getReason()).contains("转出净值日");
+        assertThat(convert.getReason()).contains("转入净值日");
+        assertThat(convert.getTransferOutDate()).isEqualTo(java.time.LocalDate.of(2026, 8, 6));
+        assertThat(convert.getTransferInDate()).isEqualTo(java.time.LocalDate.of(2026, 8, 7));
     }
 }

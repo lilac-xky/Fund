@@ -37,6 +37,11 @@ class AlipayImportServiceTest {
     private AlipayImportServiceImpl service;
 
     /**
+     * 品种表桩，用例需要临时改返回内容时用
+     */
+    private VarietyMapper varietyMapper;
+
+    /**
      * 装配服务，基金全集与品种表用桩替代
      */
     @BeforeEach
@@ -52,8 +57,12 @@ class AlipayImportServiceTest {
         ReflectionTestUtils.setField(service, "fundCatalogService", catalogService);
 
         VarietyMapper varietyMapper = mock(VarietyMapper.class);
+        this.varietyMapper = varietyMapper;
         when(varietyMapper.selectListByQuery(org.mockito.ArgumentMatchers.any()))
                 .thenReturn(List.of(variety("OF:011370", "011370", "华商均衡成长混合C")));
+        // 按主键查单个品种，fillIdentity 用它回填名称与确认状态
+        when(varietyMapper.selectOneByQuery(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(variety("OF:011370", "011370", "华商均衡成长混合C"));
         ReflectionTestUtils.setField(service, "varietyMapper", varietyMapper);
 
         // 默认没有任何已导入记录，各用例按需覆盖
@@ -179,6 +188,30 @@ class AlipayImportServiceTest {
     }
 
     /**
+     * 已确认身份的品种可以直接勾选，未确认的必须拦下
+     */
+    @Test
+    @DisplayName("未确认身份的行不可勾选")
+    void unconfirmedIdentityNotSelectable() {
+        // 把品种改成未确认，模拟「转换转入了一只从没确认过的基金」
+        Variety pending = variety("OF:011370", "011370", "华商均衡成长混合C");
+        pending.setConfirmed(Boolean.FALSE);
+        when(varietyMapper.selectOneByQuery(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(pending);
+
+        List<AlipayImportRow> rows = preview(row("2026010000000000000009", "2026/10/12 14:21",
+                "蚂蚁财富-华商均衡成长混合C-买入", "10"));
+
+        assertThat(rows).hasSize(1);
+        AlipayImportRow row = rows.get(0);
+        assertThat(row.getNeedsIdentity()).isTrue();
+        assertThat(row.getIdentityConfirmed()).isFalse();
+        assertThat(row.getSelectable()).isFalse();
+        // 名称要回填，让人看到「系统认成了哪一只」
+        assertThat(row.getVarietyName()).isEqualTo("华商均衡成长混合C");
+    }
+
+    /**
      * 造一个只返回指定交易号的变动表桩，传 null 表示库里还没有任何导入记录
      *
      * @param tradeNo 已有交易号，可为 null
@@ -267,6 +300,9 @@ class AlipayImportServiceTest {
         variety.setVarietyKey(key);
         variety.setVarietyCode(code);
         variety.setVarietyName(name);
+        // 已注册的品种都是确认过的，否则会被判成「待确认身份」而不可勾选
+        variety.setConfirmed(Boolean.TRUE);
+        variety.setVarietyType(com.lilac.enums.VarietyType.OF);
         return variety;
     }
 
