@@ -70,11 +70,11 @@ public class MailRenderer {
             appendEstimateTable(builder, content);
             appendUnavailableSection(builder, content);
             if (content.fullSections()) {
-                appendDividendSection(builder, content);
-                appendGridSection(builder, content);
-                appendBondSection(builder, content);
-                appendIndicatorSection(builder, content);
-                appendLessonSection(builder, content);
+                if (!content.getDividendSummary().isEmpty()) appendDividendSection(builder, content);
+                if (!content.getGridSummary().isEmpty()) appendGridSection(builder, content);
+                if (!content.getBondSummary().isEmpty()) appendBondSection(builder, content);
+                if (!content.getIndicatorSummary().isEmpty()) appendIndicatorSection(builder, content);
+                if (!content.getLessonSummary().isEmpty()) appendLessonSection(builder, content);
             }
             appendFooter(builder, content);
         }
@@ -134,45 +134,42 @@ public class MailRenderer {
         }
         // 策略类段落只进收盘前那封，与 HTML 保持同源
         if (content.fullSections()) {
-            lines.add("");
-            lines.add("【策略提醒】");
-            if (content.getDividendSummary().isEmpty()) {
-                lines.add("  今日无红利持仓，暂无红利加减仓建议。");
+            if (!content.getDividendSummary().isEmpty()) {
+                DividendAdvisoryVO advisory = content.getDividendAdvisory();
+                lines.add("");
+                if (advisory != null && advisory.getTotalAddAmount() != null
+                        && advisory.getTotalReduceAmount() != null) {
+                    lines.add("买入合计 " + money(advisory.getTotalAddAmount()) + "　卖出合计 "
+                            + money(advisory.getTotalReduceAmount()));
+                }
+                lines.add("【策略提醒】");
+                content.getDividendSummary().forEach(summary -> lines.add("  " + summary));
             }
-            for (String summary : content.getDividendSummary()) {
-                lines.add("  " + summary);
+            if (!content.getGridSummary().isEmpty()) {
+                GridAdvisoryVO advisory = content.getGridAdvisory();
+                lines.add("");
+                if (advisory != null && advisory.getTotalBuyAmount() != null
+                        && advisory.getTotalSellAmount() != null) {
+                    lines.add("网格买入合计 " + money(advisory.getTotalBuyAmount()) + "　卖出合计 "
+                            + money(advisory.getTotalSellAmount()));
+                }
+                lines.add("【网格提醒】");
+                content.getGridSummary().forEach(summary -> lines.add("  " + summary));
             }
-            lines.add("");
-            lines.add("【网格提醒】");
-            if (content.getGridSummary().isEmpty()) {
-                lines.add("  今日无场内 ETF 持仓，暂无网格提醒。");
+            if (!content.getBondSummary().isEmpty()) {
+                lines.add("");
+                lines.add("【债券监控】");
+                content.getBondSummary().forEach(summary -> lines.add("  " + summary));
             }
-            for (String summary : content.getGridSummary()) {
-                lines.add("  " + summary);
+            if (!content.getIndicatorSummary().isEmpty()) {
+                lines.add("");
+                lines.add("【技术指标】");
+                content.getIndicatorSummary().forEach(summary -> lines.add("  " + summary));
             }
-            lines.add("");
-            lines.add("【债券监控】");
-            if (content.getBondSummary().isEmpty()) {
-                lines.add("  今日无债券型持仓，暂无换仓提醒。");
-            }
-            for (String summary : content.getBondSummary()) {
-                lines.add("  " + summary);
-            }
-            lines.add("");
-            lines.add("【技术指标】");
-            if (content.getIndicatorSummary().isEmpty()) {
-                lines.add("  今日无触发信号，指标数值请到页面查看。");
-            }
-            for (String summary : content.getIndicatorSummary()) {
-                lines.add("  " + summary);
-            }
-            lines.add("");
-            lines.add("【历史教训警示】");
-            if (content.getLessonSummary().isEmpty()) {
-                lines.add("  本次历史操作未命中追高、盲目换仓或恐慌卖出。");
-            }
-            for (String summary : content.getLessonSummary()) {
-                lines.add("  " + summary);
+            if (!content.getLessonSummary().isEmpty()) {
+                lines.add("");
+                lines.add("【历史教训警示】");
+                content.getLessonSummary().forEach(summary -> lines.add("  " + summary));
             }
         }
         lines.add("");
@@ -380,6 +377,12 @@ public class MailRenderer {
      * @param content 邮件模型
      */
     private void appendDividendSection(StringBuilder builder, MailContent content) {
+        DividendAdvisoryVO advisory = content.getDividendAdvisory();
+        if (advisory != null && advisory.getTotalAddAmount() != null && advisory.getTotalReduceAmount() != null) {
+            builder.append("<p style=\"font-size:13px;margin:0 0 8px;\">买入合计 ")
+                    .append(escape(money(advisory.getTotalAddAmount()))).append("　卖出合计 ")
+                    .append(escape(money(advisory.getTotalReduceAmount()))).append("</p>");
+        }
         builder.append("<h3 style=\"font-size:15px;margin:16px 0 6px;\">策略提醒</h3>");
         if (content.getDividendSummary().isEmpty()) {
             builder.append("<p style=\"font-size:13px;color:#8a919f;margin:0 0 8px;\">今日无红利持仓，暂无红利加减仓建议。</p>");
@@ -390,12 +393,6 @@ public class MailRenderer {
             builder.append("<li>").append(escape(summary)).append("</li>");
         }
         builder.append("</ul>");
-        DividendAdvisoryVO advisory = content.getDividendAdvisory();
-        if (advisory != null && advisory.getTotalAddAmount() != null && advisory.getTotalReduceAmount() != null) {
-            builder.append("<p style=\"font-size:13px;margin:0 0 8px;\">买入合计 ")
-                    .append(escape(money(advisory.getTotalAddAmount()))).append("　卖出合计 ")
-                    .append(escape(money(advisory.getTotalReduceAmount()))).append("</p>");
-        }
     }
 
     /**
@@ -405,6 +402,12 @@ public class MailRenderer {
      * @param content 邮件模型
      */
     private void appendGridSection(StringBuilder builder, MailContent content) {
+        GridAdvisoryVO advisory = content.getGridAdvisory();
+        if (advisory != null && advisory.getTotalBuyAmount() != null && advisory.getTotalSellAmount() != null) {
+            builder.append("<p style=\"font-size:13px;margin:0 0 8px;\">网格买入合计 ")
+                    .append(escape(money(advisory.getTotalBuyAmount()))).append("　卖出合计 ")
+                    .append(escape(money(advisory.getTotalSellAmount()))).append("</p>");
+        }
         builder.append("<h3 style=\"font-size:15px;margin:16px 0 6px;\">网格提醒</h3>");
         if (content.getGridSummary().isEmpty()) {
             builder.append("<p style=\"font-size:13px;color:#8a919f;margin:0 0 8px;\">")
@@ -416,12 +419,6 @@ public class MailRenderer {
             builder.append("<li>").append(escape(summary)).append("</li>");
         }
         builder.append("</ul>");
-        GridAdvisoryVO advisory = content.getGridAdvisory();
-        if (advisory != null && advisory.getTotalBuyAmount() != null && advisory.getTotalSellAmount() != null) {
-            builder.append("<p style=\"font-size:13px;margin:0 0 8px;\">网格买入合计 ")
-                    .append(escape(money(advisory.getTotalBuyAmount()))).append("　卖出合计 ")
-                    .append(escape(money(advisory.getTotalSellAmount()))).append("</p>");
-        }
         if (advisory != null && advisory.getDividendNote() != null) {
             builder.append("<p style=\"font-size:12px;color:#8a919f;margin:0 0 8px;\">")
                     .append(escape(advisory.getDividendNote())).append("</p>");

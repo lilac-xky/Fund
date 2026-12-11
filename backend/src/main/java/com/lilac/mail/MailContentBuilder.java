@@ -247,14 +247,11 @@ public class MailContentBuilder {
             content.setDividendAdvisory(advisory);
             content.setDividendAvailable(Boolean.TRUE.equals(advisory.getParamUsable()));
             List<String> summaries = new ArrayList<>();
-            if (!content.isDividendAvailable()) {
-                summaries.add("有红利基金还没配置参数，本次不给加减仓动作：" + join(advisory.getParamIssues()));
-            }
             for (DividendAdviceVO advice : safe(advisory.getItems())) {
-                summaries.add(summaryOf(advice));
-            }
-            for (DividendAdviceVO advice : safe(advisory.getSkippedItems())) {
-                summaries.add(summaryOf(advice));
+                if (advice.getAction() == com.lilac.enums.DividendAction.ADD
+                        || advice.getAction() == com.lilac.enums.DividendAction.REDUCE) {
+                    summaries.add(summaryOf(advice));
+                }
             }
             content.setDividendSummary(summaries);
         } catch (RuntimeException e) {
@@ -310,13 +307,9 @@ public class MailContentBuilder {
             content.setGridAdvisory(advisory);
             content.setGridAvailable(Boolean.TRUE.equals(advisory.getParamUsable()));
             List<String> summaries = new ArrayList<>();
-            if (!content.isGridAvailable()) {
-                summaries.add("有标的还没划格子，网格对它不生效：" + join(advisory.getParamIssues()));
-            }
-            summaries.addAll(safe(advisory.getSummary()));
-            if (summaries.isEmpty()) {
-                summaries.add("场内 ETF 当前价未越过任何网格线，本次无网格提醒");
-            }
+            safe(advisory.getSummary()).stream()
+                    .filter(summary -> summary.contains("触发网格线"))
+                    .forEach(summaries::add);
             content.setGridSummary(summaries);
         } catch (RuntimeException e) {
             log.warn("网格提醒装配失败，邮件里标注为不可用：{}", e.getMessage());
@@ -347,13 +340,9 @@ public class MailContentBuilder {
             content.setBondAdvisory(advisory);
             content.setBondAvailable(Boolean.TRUE.equals(advisory.getParamUsable()));
             List<String> summaries = new ArrayList<>();
-            if (!content.isBondAvailable()) {
-                summaries.add("债券监控参数不合法，本次不给换仓提醒：" + join(advisory.getParamIssues()));
-            }
-            summaries.addAll(safe(advisory.getSummary()));
-            if (summaries.isEmpty()) {
-                summaries.add("债券基金净值未横盘也未转弱，本次无换仓提醒");
-            }
+            safe(advisory.getSummary()).stream()
+                    .filter(summary -> summary.contains("考虑换仓"))
+                    .forEach(summaries::add);
             content.setBondSummary(summaries);
         } catch (RuntimeException e) {
             log.warn("债券监控装配失败，邮件里标注为不可用：{}", e.getMessage());
@@ -388,12 +377,9 @@ public class MailContentBuilder {
             }
             content.setIndicatorAvailable(Boolean.TRUE.equals(advisory.getParamUsable()));
             List<String> summaries = new ArrayList<>();
-            if (!content.isIndicatorAvailable()) {
-                summaries.add("指标参数不合法，本次不给指标信号：" + join(advisory.getParamIssues()));
-                content.setIndicatorSummary(summaries);
-                return;
-            }
-            summaries.addAll(safe(advisory.getSummary()));
+            safe(advisory.getSummary()).stream()
+                    .filter(summary -> !summary.contains("无法计算指标"))
+                    .forEach(summaries::add);
             content.setIndicatorSummary(summaries);
         } catch (RuntimeException e) {
             log.warn("技术指标装配失败，邮件里标注为不可用：{}", e.getMessage());

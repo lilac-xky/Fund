@@ -30,8 +30,7 @@
               <div class="app-eyebrow">Rules</div>
               <h1 class="app-h1">警示规则</h1>
               <p class="app-lede">
-                三类历史错误模式各有多条件，任一条不满足就不提醒。改动保存后立刻影响下一次收盘前邮件。
-                想先看看会命中多少，用下面的试算。
+                当前规则只检查三类预设情形。改动保存后会影响后续检查，可先用历史交易试算命中情况。
               </p>
             </div>
 
@@ -103,9 +102,21 @@
                   用上面填的阈值在过去的买卖记录上跑一遍，看看会命中多少条。
                   结果会回显实际使用的参数，便于对照——改动参数后再试算，两次结果才可比。
                 </p>
-                <AppAlert kind="info">
-                  试算接口（`POST /lesson/trial`）尚未生成到 `src/api/`，
-                  重新生成后此处会出现「开始试算」按钮与命中明细。
+                <AppButton size="sm" :disabled="trialLoading" @click="runTrial">
+                  {{ trialLoading ? '试算中…' : '开始试算' }}
+                </AppButton>
+                <AppAlert v-if="trialError" kind="error">{{ trialError }}</AppAlert>
+                <AppAlert v-if="trialResult" kind="info">
+                  回看 {{ trialResult.days ?? '—' }} 天，共检查
+                  {{ trialResult.checkedCount ?? 0 }} 笔， 命中
+                  {{ trialResult.hitCount ?? 0 }} 条。{{ trialResult.note ?? '' }}
+                  <ul v-if="trialResult.hits?.length" class="app-trial__hits">
+                    <li v-for="(hit, index) in trialResult.hits" :key="index">
+                      {{ hit.triggerDate }} {{ hit.varietyCode }} {{ hit.varietyName }}：{{
+                        hit.patternLabel
+                      }}
+                    </li>
+                  </ul>
                 </AppAlert>
               </AppGroup>
 
@@ -132,6 +143,7 @@ import AppSwitch from '@/ui/AppSwitch.vue'
 import AppPulseBar from '@/layout/AppPulseBar.vue'
 import AppTopBar from '@/layout/AppTopBar.vue'
 import { overview as settingOverview, save as settingSave } from '@/api/settingController'
+import { trial as lessonTrial } from '@/api/lessonController'
 import { ElMessage } from '@/ui/message'
 
 /** 内联图标 */
@@ -185,6 +197,9 @@ const masterOn = ref(true)
 const draft = reactive<Record<string, string>>({})
 const baseline = reactive<Record<string, string>>({})
 const fields = ref<API.SettingItemVO[]>([])
+const trialLoading = ref(false)
+const trialError = ref('')
+const trialResult = ref<API.LessonTrialVO>()
 
 /** 把字段按规则分组 */
 const rules = computed(() =>
@@ -297,6 +312,26 @@ async function save(): Promise<void> {
   }
 }
 
+/** 用当前编辑中的阈值回看历史交易 */
+async function runTrial(): Promise<void> {
+  trialLoading.value = true
+  trialError.value = ''
+  try {
+    const result = await lessonTrial({
+      chaseTolerance: Number(draft.chaseTolerance),
+      chaseWindow: Number(draft.chaseWindow),
+      panicLossDays: Number(draft.panicLossDays),
+      panicLossRate: Number(draft.panicLossRate),
+      familiarDays: Number(draft.familiarDays),
+    })
+    trialResult.value = result.data
+  } catch {
+    trialError.value = '试算失败，请确认历史交易与行情数据可读取'
+  } finally {
+    trialLoading.value = false
+  }
+}
+
 onMounted(() => {
   draft['lessonParticipateInAlert'] = 'true'
   baseline['lessonParticipateInAlert'] = 'true'
@@ -328,5 +363,10 @@ onMounted(() => {
   flex-wrap: wrap;
   gap: 8px;
   margin: 4px 0 16px;
+}
+
+.app-trial__hits {
+  margin: 8px 0 0;
+  padding-left: 18px;
 }
 </style>

@@ -10,7 +10,6 @@ import ReviewView from '@/views/ReviewView.vue'
 import IndicatorView from '@/views/IndicatorView.vue'
 import LessonView from '@/views/LessonView.vue'
 import SourceView from '@/views/SourceView.vue'
-import CategoryView from '@/views/CategoryView.vue'
 import RuleView from '@/views/RuleView.vue'
 import ScreenshotView from '@/views/ScreenshotView.vue'
 import TaskView from '@/views/TaskView.vue'
@@ -29,7 +28,6 @@ const router = createRouter({
     { path: '/indicator', name: 'indicator', component: IndicatorView },
     { path: '/lesson', name: 'lesson', component: LessonView },
     { path: '/source', name: 'source', component: SourceView },
-    { path: '/category', name: 'category', component: CategoryView },
     { path: '/rule', name: 'rule', component: RuleView },
     { path: '/screenshot', name: 'screenshot', component: ScreenshotView },
     { path: '/task', name: 'task', component: TaskView },

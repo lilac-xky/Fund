@@ -140,7 +140,6 @@ const navItems = [
   { key: 'rule', label: '规则' },
   { key: 'review', label: '复盘' },
   { key: 'task', label: '调度' },
-  { key: 'category', label: '类型' },
   { key: 'screenshot', label: '核对' },
   { key: 'source', label: '数据源' },
 ]
