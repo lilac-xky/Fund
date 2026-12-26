@@ -50,7 +50,6 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -282,7 +281,7 @@ class EstimateIntegrationTest {
         verify(marketQuoteAdapter, times(2)).quotes(symbols.capture());
         assertThat(symbols.getAllValues()).containsExactly(List.of("sz159901"), List.of("sz159902"));
         verifyNoInteractions(estimateTrackStore);
-        verify(estimateSnapshotService, never()).saveBatch(anyList(), any(LocalDate.class));
+        verifyNoInteractions(estimateSnapshotService);
 
         EstimateBatchVO cached = estimateService.estimateBatch(full);
         assertThat(cached.getEstimableCount()).isEqualTo(2);

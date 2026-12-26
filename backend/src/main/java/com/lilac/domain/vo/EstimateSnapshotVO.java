@@ -128,6 +128,11 @@ public class EstimateSnapshotVO implements Serializable {
     private LocalDate dataCutoffDate;
 
     /**
+     * 所属正式预估批次，旧版留存为空
+     */
+    private Long batchId;
+
+    /**
      * 留存写入时间
      */
     private LocalDateTime createTime;

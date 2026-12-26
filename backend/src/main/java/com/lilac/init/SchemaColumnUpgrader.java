@@ -42,6 +42,8 @@ public class SchemaColumnUpgrader implements ApplicationRunner {
         Map<String, String> snapshotColumns = new LinkedHashMap<>();
         snapshotColumns.put("centerChange",
                 "DECIMAL(12, 6) DEFAULT NULL COMMENT '当时内部点估计，百分点；B 档专用，只供区间残差统计'");
+        snapshotColumns.put("batchId",
+                "BIGINT DEFAULT NULL COMMENT '所属正式预估批次，旧版留存为空'");
         REQUIRED_COLUMNS.put("estimate_snapshot", snapshotColumns);
 
         Map<String, String> netWorthColumns = new LinkedHashMap<>();

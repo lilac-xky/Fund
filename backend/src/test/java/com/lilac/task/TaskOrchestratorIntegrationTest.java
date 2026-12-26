@@ -11,6 +11,7 @@ import com.lilac.enums.SendPoint;
 import com.lilac.enums.SendStatus;
 import com.lilac.exception.BusinessException;
 import com.lilac.mapper.SendRecordMapper;
+import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.SendRecordService;
 import com.lilac.task.model.PointOutcome;
 import com.mybatisflex.core.query.QueryWrapper;
@@ -65,6 +66,9 @@ class TaskOrchestratorIntegrationTest {
 
     @MockitoBean
     private TaskOutcomeDispatcher taskOutcomeDispatcher;
+
+    @MockitoBean
+    private EstimateFormalBatchService estimateFormalBatchService;
 
     @MockitoBean
     private ClockGuard clockGuard;
@@ -252,6 +256,40 @@ class TaskOrchestratorIntegrationTest {
         assertThat(rows.get(0).getStatus()).isEqualTo(SendStatus.FAILED);
         assertThat(rows.get(0).getFailReason()).isEqualTo("SMTP 认证失败");
         assertThat(rows.get(0).getSentTime()).isNull();
+    }
+
+    /**
+     * 定时发送成功后把正式批次记为已发送并保存正文路径
+     */
+    @Test
+    @DisplayName("正式批次回写定时发送成功")
+    void formalOutcomeRecordedAfterScheduledSend() {
+        PointOutcome outcome = PointOutcome.ok("产出成功");
+        outcome.setFormalBatchId(7788L);
+        outcome.setContentPath("mail/pre-close.txt");
+        Mockito.when(taskOutcomeDispatcher.dispatch(SendPoint.PRE_CLOSE, FRIDAY, false)).thenReturn(outcome);
+        Mockito.when(estimateFormalBatchService.recordOutcome(7788L, SendStatus.SENT, "mail/pre-close.txt"))
+                .thenReturn(true);
+
+        orchestrator.fireAt(SendPoint.PRE_CLOSE, preCloseDue());
+
+        Mockito.verify(estimateFormalBatchService)
+                .recordOutcome(7788L, SendStatus.SENT, "mail/pre-close.txt");
+    }
+
+    /**
+     * 发信失败时把正式批次记为失败，不伪造发送时间
+     */
+    @Test
+    @DisplayName("正式批次回写发送失败")
+    void formalOutcomeRecordedAsFailed() {
+        PointOutcome outcome = PointOutcome.fail("SMTP 认证失败");
+        outcome.setFormalBatchId(7788L);
+        Mockito.when(taskOutcomeDispatcher.dispatch(SendPoint.PRE_CLOSE, FRIDAY, false)).thenReturn(outcome);
+
+        orchestrator.triggerManually(SendPoint.PRE_CLOSE, FRIDAY, false);
+
+        Mockito.verify(estimateFormalBatchService).recordOutcome(7788L, SendStatus.FAILED, null);
     }
 
     /**

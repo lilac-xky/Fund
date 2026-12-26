@@ -9,6 +9,7 @@ import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.enums.SendPoint;
 import com.lilac.enums.SendStatus;
 import com.lilac.enums.TaskTrigger;
+import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.NetWorthReadinessService;
 import com.lilac.task.model.PointOutcome;
 import com.lilac.utils.ThrowUtils;
@@ -50,6 +51,8 @@ public class TaskOrchestrator {
 
     private final NetWorthReadinessService netWorthReadinessService;
 
+    private final EstimateFormalBatchService estimateFormalBatchService;
+
     /**
      * 注入调度依赖，编排层只做时序与留痕，产出交给分派器
      *
@@ -60,11 +63,13 @@ public class TaskOrchestrator {
      * @param dispatcher           产出分派器
      * @param mailArchive          邮件留存，供总览带出未送达件
      * @param netWorthReadinessService 晚间净值就绪判定
+     * @param estimateFormalBatchService 收盘前正式批次业务
      */
     public TaskOrchestrator(TaskProperties taskProperties, TradingCalendar tradingCalendar,
                             ClockGuard clockGuard, SendLedger sendLedger, TaskOutcomeDispatcher dispatcher,
-                            com.lilac.mail.MailArchive mailArchive,
-                            NetWorthReadinessService netWorthReadinessService) {
+                             com.lilac.mail.MailArchive mailArchive,
+                             NetWorthReadinessService netWorthReadinessService,
+                             EstimateFormalBatchService estimateFormalBatchService) {
         this.taskProperties = taskProperties;
         this.tradingCalendar = tradingCalendar;
         this.clockGuard = clockGuard;
@@ -72,6 +77,7 @@ public class TaskOrchestrator {
         this.dispatcher = dispatcher;
         this.mailArchive = mailArchive;
         this.netWorthReadinessService = netWorthReadinessService;
+        this.estimateFormalBatchService = estimateFormalBatchService;
     }
 
     /**
@@ -306,6 +312,7 @@ public class TaskOrchestrator {
     private PointOutcome execute(SendPoint point, LocalDate date, TaskTrigger trigger, boolean resend) {
         sendLedger.markPending(date, point);
         PointOutcome outcome = dispatcher.dispatch(point, date, resend);
+        recordFormalOutcome(outcome, trigger);
         if (outcome.isSuccess()) {
             sendLedger.markSent(date, point, trigger, outcome.getContentPath());
             log.info("时点 {} 执行成功（{}）：{}", point, trigger.getLabel(), outcome.getDetail());
@@ -314,6 +321,28 @@ public class TaskOrchestrator {
             log.warn("时点 {} 执行失败（{}）：{}", point, trigger.getLabel(), outcome.getFailReason());
         }
         return outcome;
+    }
+
+    /**
+     * 把正式批次的邮件发送结果写回批次，写入失败只告警不影响已完成的发信
+     *
+     * @param outcome 本次产出结果
+     * @param trigger 触发来源
+     */
+    private void recordFormalOutcome(PointOutcome outcome, TaskTrigger trigger) {
+        if (outcome.getFormalBatchId() == null) {
+            return;
+        }
+        SendStatus status = !outcome.isSuccess() ? SendStatus.FAILED
+                : (trigger == TaskTrigger.SCHEDULED ? SendStatus.SENT : SendStatus.RESENT);
+        try {
+            if (!estimateFormalBatchService.recordOutcome(outcome.getFormalBatchId(), status,
+                    outcome.getContentPath())) {
+                log.warn("正式预估批次发送结果未记录 批次={} 状态={}", outcome.getFormalBatchId(), status);
+            }
+        } catch (RuntimeException e) {
+            log.warn("正式预估批次发送结果记录失败 批次={}：{}", outcome.getFormalBatchId(), e.getMessage());
+        }
     }
 
     /**

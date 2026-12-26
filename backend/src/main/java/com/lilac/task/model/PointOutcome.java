@@ -30,6 +30,11 @@ public class PointOutcome implements Serializable {
      */
     private String failReason;
 
+    /**
+     * 收盘前正式预估批次主键，无正式批次时为空
+     */
+    private Long formalBatchId;
+
     private static final long serialVersionUID = 1L;
 
     /**

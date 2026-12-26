@@ -485,11 +485,11 @@ class EstimateCalibrationIntegrationTest {
     }
 
     /**
-     * 白天跑一次预估后当日留存即可被晚间校准读到，形成闭环
+     * 普通页面或采样预估只算结果，不写正式留存
      */
     @Test
-    @DisplayName("预估后留存可直接供校准读取")
-    void estimateRetainsSnapshot() {
+    @DisplayName("普通预估不写正式留存")
+    void normalEstimateDoesNotRetainSnapshot() {
         saveVariety("ETF:510300", VarietyType.ETF, "510300", "沪深300ETF", FundCategory.ETF);
         saveCatalog("510300", "沪深300ETF", "指数型-股票");
         when(marketQuoteAdapter.quotes(anyList()))
@@ -503,9 +503,7 @@ class EstimateCalibrationIntegrationTest {
         assertThat(batch.getEstimableCount()).isEqualTo(1);
         List<EstimateSnapshot> rows = estimateSnapshotMapper.selectListByQuery(QueryWrapper.create()
                 .eq(EstimateSnapshot::getVarietyKey, "ETF:510300"));
-        assertThat(rows).hasSize(1);
-        assertThat(rows.get(0).getEstimatedChange()).isEqualByComparingTo("0.8500");
-        assertThat(rows.get(0).getOutputTier()).isEqualTo("A");
+        assertThat(rows).isEmpty();
     }
 
     /**

@@ -119,4 +119,9 @@ public class EstimateSnapshot extends BaseEntity {
      * 当时数据截止日期
      */
     private LocalDate dataCutoffDate;
+
+    /**
+     * 所属正式预估批次，旧版留存为空
+     */
+    private Long batchId;
 }

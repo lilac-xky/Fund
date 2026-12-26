@@ -27,14 +27,15 @@ public class EstimateSnapshotServiceImpl implements EstimateSnapshotService {
     private EstimateSnapshotMapper estimateSnapshotMapper;
 
     /**
-     * 留存一批预估结果，同一只基金同一天存在则覆盖
+     * 留存正式预估批次结果，同一只基金同一天存在则覆盖
      *
      * @param items     预估结果
      * @param tradeDate 预估所属交易日
+     * @param batchId   正式预估批次主键
      * @return 实际写入条数
      */
     @Override
-    public int saveBatch(List<EstimateVO> items, LocalDate tradeDate) {
+    public int saveBatch(List<EstimateVO> items, LocalDate tradeDate, Long batchId) {
         if (items == null || items.isEmpty() || tradeDate == null) {
             return 0;
         }
@@ -44,7 +45,7 @@ public class EstimateSnapshotServiceImpl implements EstimateSnapshotService {
             if (item == null || item.getVarietyKey() == null || item.getVarietyKey().isBlank()) {
                 continue;
             }
-            EstimateSnapshot entity = toEntity(item, tradeDate);
+            EstimateSnapshot entity = toEntity(item, tradeDate, batchId);
             Long id = existing.get(item.getVarietyKey());
             if (id == null) {
                 written += estimateSnapshotMapper.insertSelective(entity);
@@ -111,9 +112,10 @@ public class EstimateSnapshotServiceImpl implements EstimateSnapshotService {
      *
      * @param item      预估结果
      * @param tradeDate 预估所属交易日
+     * @param batchId   正式预估批次主键
      * @return 留存实体
      */
-    private EstimateSnapshot toEntity(EstimateVO item, LocalDate tradeDate) {
+    private EstimateSnapshot toEntity(EstimateVO item, LocalDate tradeDate, Long batchId) {
         EstimateSnapshot entity = new EstimateSnapshot();
         entity.setVarietyKey(item.getVarietyKey());
         entity.setTradeDate(tradeDate);
@@ -136,6 +138,7 @@ public class EstimateSnapshotServiceImpl implements EstimateSnapshotService {
         entity.setResidualP90(item.getResidualP90());
         entity.setQuoteDate(item.getQuoteDate());
         entity.setDataCutoffDate(item.getQuoteDate() == null ? item.getNetWorthDate() : item.getQuoteDate());
+        entity.setBatchId(batchId);
         return entity;
     }
 }

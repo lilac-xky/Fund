@@ -6,6 +6,7 @@ import com.lilac.adapter.model.MarketHistory;
 import com.lilac.adapter.model.MarketQuote;
 import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.adapter.quote.MarketQuoteAdapter;
+import com.lilac.config.FundClock;
 import com.lilac.domain.dto.estimate.EstimateBatchRequest;
 import com.lilac.domain.dto.estimate.EstimateErrorQueryRequest;
 import com.lilac.domain.dto.holding.HoldingQueryRequest;
@@ -42,7 +43,6 @@ import com.lilac.enums.VarietyType;
 import com.lilac.exception.BusinessException;
 import com.lilac.service.EstimateErrorService;
 import com.lilac.service.EstimateService;
-import com.lilac.service.EstimateSnapshotService;
 import com.lilac.service.FundCatalogService;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.FundSnapshotService;
@@ -124,10 +124,10 @@ public class EstimateServiceImpl implements EstimateService {
     private EstimateErrorService estimateErrorService;
 
     @Resource
-    private EstimateSnapshotService estimateSnapshotService;
+    private MarketQuoteAdapter marketQuoteAdapter;
 
     @Resource
-    private MarketQuoteAdapter marketQuoteAdapter;
+    private FundClock fundClock;
 
     /**
      * 按持仓批量预估当日涨跌，可预估与不可预估分两组，不可预估的不参与整体统计
@@ -138,7 +138,7 @@ public class EstimateServiceImpl implements EstimateService {
     @Override
     public EstimateBatchVO estimateBatch(EstimateBatchRequest request) {
         EstimateBatchRequest query = request == null ? new EstimateBatchRequest() : request;
-        LocalDate today = LocalDate.now();
+        LocalDate today = fundClock.today();
         boolean refresh = Boolean.TRUE.equals(query.getRefresh());
         boolean fullScope = query.getVarietyKeys() == null || query.getVarietyKeys().isEmpty();
         List<String> varietyKeys = resolveVarietyKeys(query);
@@ -158,7 +158,6 @@ public class EstimateServiceImpl implements EstimateService {
         // 留存与缓存都按「行情所属交易日」记账，否则开盘前跑一次会拿昨日行情覆盖昨日留档
         LocalDate dataDate = result.getDataDate() == null ? today : result.getDataDate();
         if (fullScope) {
-            retainSnapshots(result, dataDate);
             estimateCache.save(result, dataDate);
             recordTrack(result, dataDate);
         }
@@ -173,7 +172,7 @@ public class EstimateServiceImpl implements EstimateService {
      */
     @Override
     public EstimateTrackVO track(LocalDate tradeDate) {
-        LocalDate date = tradeDate == null ? LocalDate.now() : tradeDate;
+        LocalDate date = tradeDate == null ? fundClock.today() : tradeDate;
         EstimateTrack track = estimateTrackStore.read(date);
         EstimateTrackVO vo = new EstimateTrackVO();
         vo.setTradeDate(date);
@@ -193,28 +192,6 @@ public class EstimateServiceImpl implements EstimateService {
      */
     private void recordTrack(EstimateBatchVO result, LocalDate tradeDate) {
         estimateTrackStore.record(tradeDate, result.getOverallChange(), result.getEstimableCount());
-    }
-
-    /**
-     * 把本次输出的逐只结论留存，供晚间校准逐只对照
-     *
-     * @param result    预估总览
-     * @param tradeDate 预估所属交易日
-     */
-    private void retainSnapshots(EstimateBatchVO result, LocalDate tradeDate) {
-        List<EstimateVO> items = new ArrayList<>();
-        if (result.getItems() != null) {
-            items.addAll(result.getItems());
-        }
-        if (result.getUnavailableItems() != null) {
-            items.addAll(result.getUnavailableItems());
-        }
-        try {
-            estimateSnapshotService.saveBatch(items, tradeDate);
-        } catch (RuntimeException e) {
-            // 留存失败只是让晚间校准缺一条记录，不能让预估本身失败
-            log.warn("当日预估留存失败 日期={}：{}", tradeDate, e.getMessage());
-        }
     }
 
     /**
@@ -380,8 +357,8 @@ public class EstimateServiceImpl implements EstimateService {
     private List<EstimateErrorVO> loadHistory(String varietyKey) {
         EstimateErrorQueryRequest query = new EstimateErrorQueryRequest();
         query.setVarietyKey(varietyKey);
-        query.setStartDate(LocalDate.now().minusDays(HISTORY_LOOKBACK_DAYS));
-        query.setEndDate(LocalDate.now());
+        query.setStartDate(fundClock.today().minusDays(HISTORY_LOOKBACK_DAYS));
+        query.setEndDate(fundClock.today());
         try {
             return estimateErrorService.listEstimateError(query);
         } catch (BusinessException e) {

@@ -192,6 +192,8 @@ fund:
     max-excluded-weight: 30
     # 预估结果缓存保留时间，秒
     cache-ttl-seconds: 1800
+    # 收盘前正式预估的收盘界限，达到该时刻后的手动或补跑计算记为收盘后补算
+    formal-cutoff: "15:00"
     calibration:
       # 取当日实际净值时的回溯天数，覆盖净值公布延迟
       actual-lookback-days: 10

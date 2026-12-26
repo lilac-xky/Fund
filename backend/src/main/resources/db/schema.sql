@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS estimate_snapshot (
     residualP90           DECIMAL(12, 6)          DEFAULT NULL COMMENT '当时黄金残差 P90，百分点',
     quoteDate             DATE                    DEFAULT NULL COMMENT '当时行情数据日期',
     dataCutoffDate        DATE                    DEFAULT NULL COMMENT '当时数据截止日期',
+    batchId               BIGINT                  DEFAULT NULL COMMENT '所属正式预估批次，旧版留存为空',
     createTime            DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updateTime            DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -127,6 +128,24 @@ CREATE TABLE IF NOT EXISTS estimate_snapshot (
     KEY idxSnapshotTradeDate (tradeDate)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='当日预估留存，供晚间校准与误差追溯，不可从上游重建';
+
+CREATE TABLE IF NOT EXISTS estimate_formal_batch (
+    id             BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键，应用侧雪花生成，未提供时由数据库自增',
+    tradeDate      DATE         NOT NULL COMMENT '正式预估所属交易日',
+    computedAt     DATETIME     NOT NULL COMMENT '本次正式预估实际计算时间',
+    dataDate       DATE                  DEFAULT NULL COMMENT '本次预估采用的行情日期',
+    afterClose     TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否收盘后补算',
+    resultJson     LONGTEXT     NOT NULL COMMENT '正式批次完整预估结果，供发信与重试复用同一批数字',
+    sendStatus     VARCHAR(16)  NOT NULL DEFAULT 'PENDING' COMMENT '发送状态 PENDING / SENT / RESENT / FAILED',
+    attemptCount   INT          NOT NULL DEFAULT 0 COMMENT '发送尝试次数',
+    sentAt         DATETIME              DEFAULT NULL COMMENT '最近一次发送成功时间',
+    contentPath    VARCHAR(512)          DEFAULT NULL COMMENT '最近一次成功发送的正文留存路径',
+    createTime     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updateTime     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY ukFormalBatchTradeDate (tradeDate)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='收盘前正式预估批次，固定邮件与晚间校准共用的同一批结果';
 
 CREATE TABLE IF NOT EXISTS estimate_gold_beta (
     id          BIGINT         NOT NULL AUTO_INCREMENT COMMENT '主键，应用侧雪花生成，未提供时由数据库自增',
