@@ -13,6 +13,7 @@ import com.lilac.domain.vo.SettingItemVO;
 import com.lilac.domain.vo.SettingOverviewVO;
 import com.lilac.domain.vo.SettingSaveVO;
 import com.lilac.domain.vo.StrategyParamVO;
+import com.lilac.engine.EstimateCacheInvalidator;
 import com.lilac.enums.ParamGroup;
 import com.lilac.mail.MailProperties;
 import com.lilac.mail.SecretsWriter;
@@ -60,6 +61,9 @@ public class SettingServiceImpl implements SettingService {
 
     @Resource
     private SmtpMailSender smtpMailSender;
+
+    @Resource
+    private EstimateCacheInvalidator estimateCacheInvalidator;
 
     /**
      * 读取全部参数分组，库里没有的字段回落到内置默认值并标注未自定义
@@ -128,6 +132,9 @@ public class SettingServiceImpl implements SettingService {
                 saved++;
             }
         }
+        if (saved > 0) {
+            estimateCacheInvalidator.invalidateAfterCommit();
+        }
         result.setOk(Boolean.TRUE);
         result.setSavedCount(saved);
         result.setMessage("已保存 " + saved + " 项参数");
@@ -151,6 +158,7 @@ public class SettingServiceImpl implements SettingService {
             result.setMessage("未知的参数分组");
             return result;
         }
+        int saved = 0;
         for (SettingFieldCatalog.FieldDef def : SettingFieldCatalog.of(paramGroup)) {
             ParamSaveRequest saveRequest = new ParamSaveRequest();
             saveRequest.setParamGroup(paramGroup);
@@ -161,6 +169,10 @@ public class SettingServiceImpl implements SettingService {
                 continue;
             }
             strategyParamService.saveParam(saveRequest);
+            saved++;
+        }
+        if (saved > 0) {
+            estimateCacheInvalidator.invalidateAfterCommit();
         }
         result.setOk(Boolean.TRUE);
         result.setMessage("已恢复为内置默认值");

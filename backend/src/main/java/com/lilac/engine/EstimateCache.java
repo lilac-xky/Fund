@@ -79,6 +79,18 @@ public class EstimateCache {
     }
 
     /**
+     * 清掉全部日期的全量预估缓存，供持仓或预估参数提交后调用
+     */
+    public void evictAll() {
+        try {
+            redissonClient.getKeys().deleteByPattern(RedisKeys.ESTIMATE_FULL + "*");
+        } catch (RuntimeException e) {
+            // 缓存失效只影响新鲜度，清理失败不能反过来阻断持仓写入
+            log.warn("预估缓存全量清理失败：{}", e.getMessage());
+        }
+    }
+
+    /**
      * 取指定日期的缓存桶，key 按日期区分，跨日不串数据
      *
      * @param tradeDate 数据日期

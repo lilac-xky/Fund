@@ -4,6 +4,7 @@ import cn.hutool.core.bean.BeanUtil;
 import com.lilac.adapter.model.MarketQuote;
 import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.adapter.quote.MarketQuoteAdapter;
+import com.lilac.engine.EstimateCacheInvalidator;
 import com.lilac.engine.DividendCalculator;
 import com.lilac.domain.dto.holding.HoldingBatchUpdateRequest;
 import com.lilac.domain.dto.holding.HoldingBuyRequest;
@@ -133,6 +134,9 @@ public class HoldingServiceImpl implements HoldingService {
     @Resource
     private HoldingLedgerReplayer ledgerReplayer;
 
+    @Resource
+    private EstimateCacheInvalidator estimateCacheInvalidator;
+
     /**
      * 统一查询未删除的持仓
      *
@@ -157,6 +161,7 @@ public class HoldingServiceImpl implements HoldingService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public HoldingVO buy(HoldingBuyRequest request) {
+        estimateCacheInvalidator.invalidateAfterCommit();
         // 红利再投补录要留下分红来源，普通买入不带备注
         String note = request == null || request.getNote() == null || request.getNote().isBlank()
                 ? null : request.getNote().strip();
@@ -370,6 +375,7 @@ public class HoldingServiceImpl implements HoldingService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public List<HoldingVO> sell(HoldingSellRequest request) {
+        estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null, HttpsCodeEnum.PARAMS_ERROR);
         String varietyKey = trimKey(request.getVarietyKey());
         ThrowUtils.throwIf(varietyKey == null, HttpsCodeEnum.PARAMS_ERROR, "品种业务主键不能为空");
@@ -737,6 +743,7 @@ public class HoldingServiceImpl implements HoldingService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public HoldingVO updateBatch(HoldingBatchUpdateRequest request) {
+        estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
                 "持仓批次主键不能为空");
         Holding holding = holdingMapper.selectOneById(request.getId());
@@ -827,6 +834,7 @@ public class HoldingServiceImpl implements HoldingService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean revokeBatch(HoldingChangeRevokeRequest request) {
+        estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
                 "持仓批次主键不能为空");
         Holding holding = holdingMapper.selectOneById(request.getId());
@@ -858,6 +866,7 @@ public class HoldingServiceImpl implements HoldingService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean updateSellChange(HoldingChangeUpdateRequest request) {
+        estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
                 "变动记录主键不能为空");
         ThrowUtils.throwIf(request.getTradeDate() == null && request.getUnitPrice() == null
@@ -948,6 +957,7 @@ public class HoldingServiceImpl implements HoldingService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean deleteChange(HoldingChangeRevokeRequest request) {
+        estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
                 "变动记录主键不能为空");
         HoldingChange change = holdingChangeMapper.selectOneById(request.getId());
@@ -986,6 +996,7 @@ public class HoldingServiceImpl implements HoldingService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public HoldingConvertVO convert(HoldingConvertRequest request) {
+        estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null, HttpsCodeEnum.PARAMS_ERROR);
         String fromKey = trimKey(request.getFromVarietyKey());
         String toKey = trimKey(request.getToVarietyKey());

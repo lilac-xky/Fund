@@ -140,24 +140,28 @@ public class EstimateServiceImpl implements EstimateService {
         EstimateBatchRequest query = request == null ? new EstimateBatchRequest() : request;
         LocalDate today = LocalDate.now();
         boolean refresh = Boolean.TRUE.equals(query.getRefresh());
-        if (!refresh) {
-            Optional<EstimateBatchVO> cached = estimateCache.read(today);
-            if (cached.isPresent()) {
-                EstimateBatchVO hit = cached.get();
-                // 命中缓存也要记轨迹，否则一个交易时点内只有第一次请求留下点
-                recordTrack(hit, today);
-                return hit;
-            }
-        }
+        boolean fullScope = query.getVarietyKeys() == null || query.getVarietyKeys().isEmpty();
         List<String> varietyKeys = resolveVarietyKeys(query);
         ThrowUtils.throwIf(varietyKeys.isEmpty(), HttpsCodeEnum.NOT_FOUND_ERROR,
                 "尚未录入持仓，请先录入品种与持仓");
+        if (fullScope && !refresh) {
+            Optional<EstimateBatchVO> cached = estimateCache.read(today);
+            if (cached.isPresent()) {
+                EstimateBatchVO hit = cached.get();
+                LocalDate hitDate = hit.getDataDate() == null ? today : hit.getDataDate();
+                // 命中缓存也要记轨迹，否则一个交易时点内只有第一次请求留下点
+                recordTrack(hit, hitDate);
+                return hit;
+            }
+        }
         EstimateBatchVO result = estimateInChunks(varietyKeys, today);
         // 留存与缓存都按「行情所属交易日」记账，否则开盘前跑一次会拿昨日行情覆盖昨日留档
         LocalDate dataDate = result.getDataDate() == null ? today : result.getDataDate();
-        retainSnapshots(result, dataDate);
-        estimateCache.save(result, dataDate);
-        recordTrack(result, dataDate);
+        if (fullScope) {
+            retainSnapshots(result, dataDate);
+            estimateCache.save(result, dataDate);
+            recordTrack(result, dataDate);
+        }
         return result;
     }
 

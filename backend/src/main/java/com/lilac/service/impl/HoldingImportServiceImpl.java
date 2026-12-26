@@ -8,6 +8,7 @@ import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
 import com.lilac.domain.ledger.HoldingLedgerReplayer;
 import com.lilac.domain.vo.HoldingImportResultVO;
+import com.lilac.engine.EstimateCacheInvalidator;
 import com.lilac.enums.HoldingChangeType;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.exception.BusinessException;
@@ -85,6 +86,9 @@ public class HoldingImportServiceImpl implements HoldingImportService {
     @Resource
     private HoldingLedgerReplayer ledgerReplayer;
 
+    @Resource
+    private EstimateCacheInvalidator estimateCacheInvalidator;
+
     /**
      * 整批导入：先按基金分组，每组一个事务，失败只跳过该组，其余照常写入
      *
@@ -109,6 +113,8 @@ public class HoldingImportServiceImpl implements HoldingImportService {
             String failure;
             try {
                 failure = transactionTemplate.execute(status -> {
+                    // 账单写入或清理重叠手工记录都会改变预估范围
+                    estimateCacheInvalidator.invalidateAfterCommit();
                     // 以账单为准时先清掉该基金的手工记录，否则聚合笔与明细笔会重复计入
                     if (Boolean.TRUE.equals(request.getReplaceManual())) {
                         purgeManualChanges(unit);

@@ -7,6 +7,7 @@ import com.lilac.adapter.model.MarketSymbol;
 import com.lilac.adapter.model.QuoteStatus;
 import com.lilac.adapter.quote.MarketQuoteAdapter;
 import com.lilac.domain.dto.estimate.EstimateBatchRequest;
+import com.lilac.domain.dto.holding.HoldingBuyRequest;
 import com.lilac.domain.dto.variety.VarietySaveRequest;
 import com.lilac.domain.entity.FundCatalog;
 import com.lilac.domain.vo.EstimateBatchVO;
@@ -15,19 +16,24 @@ import com.lilac.domain.vo.FundSnapshotVO;
 import com.lilac.domain.vo.HoldingItemVO;
 import com.lilac.enums.FundCategory;
 import com.lilac.enums.VarietyType;
+import com.lilac.exception.BusinessException;
 import com.lilac.mapper.FundCatalogMapper;
 import com.lilac.mapper.HoldingMapper;
 import com.lilac.service.EstimateService;
+import com.lilac.service.EstimateSnapshotService;
 import com.lilac.service.FundSnapshotService;
+import com.lilac.service.HoldingService;
 import com.lilac.service.VarietyService;
 import com.mybatisflex.core.query.QueryWrapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -38,10 +44,16 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -60,6 +72,9 @@ class EstimateIntegrationTest {
     private VarietyService varietyService;
 
     @Autowired
+    private HoldingService holdingService;
+
+    @Autowired
     private FundCatalogMapper fundCatalogMapper;
 
     @Autowired
@@ -73,6 +88,12 @@ class EstimateIntegrationTest {
 
     @MockitoBean
     private FundSnapshotService fundSnapshotService;
+
+    @MockitoSpyBean
+    private EstimateTrackStore estimateTrackStore;
+
+    @MockitoSpyBean
+    private EstimateSnapshotService estimateSnapshotService;
 
     /**
      * 清掉上一次用例留下的缓存与全集行，避免跨用例串数据
@@ -214,6 +235,81 @@ class EstimateIntegrationTest {
         assertThat(vo.getConfidenceLabel()).isNotBlank();
         assertThat(vo.getEstimatedChange()).isEqualByComparingTo("-0.4200");
         assertThat(vo.getRemarks()).anyMatch(note -> note.contains("预估基于重仓股与指数推算"));
+    }
+
+    /**
+     * 全量与局部请求各自返回正确的品种范围，局部请求不改写全量缓存、整体轨迹与正式留存
+     */
+    @Test
+    @DisplayName("全量与局部预估互不污染")
+    void fullAndPartialScopesStayIndependent() {
+        String keyA = "ETF:159901";
+        String keyB = "ETF:159902";
+        saveVariety(keyA, VarietyType.ETF, "159901", "甲测试ETF", FundCategory.ETF);
+        saveVariety(keyB, VarietyType.ETF, "159902", "乙测试ETF", FundCategory.ETF);
+        buy(keyA, "1000");
+        buy(keyB, "500");
+        LocalDate dataDate = LocalDate.now();
+        MarketQuote quoteA = okQuote("sz159901", "1.10");
+        MarketQuote quoteB = okQuote("sz159902", "-0.35");
+        quoteA.setTradeDate(dataDate);
+        quoteB.setTradeDate(dataDate);
+        when(marketQuoteAdapter.quotes(anyList())).thenReturn(Map.of("sz159901", quoteA, "sz159902", quoteB));
+        EstimateBatchRequest full = new EstimateBatchRequest();
+        full.setRefresh(Boolean.FALSE);
+
+        EstimateBatchVO first = estimateService.estimateBatch(full);
+
+        assertThat(first.getEstimableCount()).isEqualTo(2);
+        assertThat(first.getItems()).extracting(EstimateVO::getVarietyKey).containsExactlyInAnyOrder(keyA, keyB);
+        clearInvocations(marketQuoteAdapter, estimateTrackStore, estimateSnapshotService);
+
+        EstimateBatchRequest oneA = new EstimateBatchRequest();
+        oneA.setVarietyKeys(List.of(keyA, " " + keyA + " ", " "));
+        oneA.setRefresh(Boolean.FALSE);
+        EstimateBatchVO onlyA = estimateService.estimateBatch(oneA);
+        assertThat(onlyA.getRequested()).isEqualTo(1);
+        assertThat(onlyA.getItems()).extracting(EstimateVO::getVarietyKey).containsExactly(keyA);
+
+        EstimateBatchRequest forceB = new EstimateBatchRequest();
+        forceB.setVarietyKeys(List.of(keyB));
+        forceB.setRefresh(Boolean.TRUE);
+        EstimateBatchVO onlyB = estimateService.estimateBatch(forceB);
+        assertThat(onlyB.getRequested()).isEqualTo(1);
+        assertThat(onlyB.getItems()).extracting(EstimateVO::getVarietyKey).containsExactly(keyB);
+
+        ArgumentCaptor<List<String>> symbols = ArgumentCaptor.forClass(List.class);
+        verify(marketQuoteAdapter, times(2)).quotes(symbols.capture());
+        assertThat(symbols.getAllValues()).containsExactly(List.of("sz159901"), List.of("sz159902"));
+        verifyNoInteractions(estimateTrackStore);
+        verify(estimateSnapshotService, never()).saveBatch(anyList(), any(LocalDate.class));
+
+        EstimateBatchVO cached = estimateService.estimateBatch(full);
+        assertThat(cached.getEstimableCount()).isEqualTo(2);
+        assertThat(cached.getItems()).extracting(EstimateVO::getVarietyKey).containsExactlyInAnyOrder(keyA, keyB);
+        verify(marketQuoteAdapter, times(2)).quotes(anyList());
+
+        EstimateBatchRequest blanks = new EstimateBatchRequest();
+        blanks.setVarietyKeys(List.of("", "   "));
+        blanks.setRefresh(Boolean.FALSE);
+        assertThatThrownBy(() -> estimateService.estimateBatch(blanks))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("不能全为空");
+        verify(marketQuoteAdapter, times(2)).quotes(anyList());
+    }
+
+    /**
+     * 写入一只测试持仓
+     *
+     * @param varietyKey 品种业务主键
+     * @param shares     持有份额
+     */
+    private void buy(String varietyKey, String shares) {
+        HoldingBuyRequest request = new HoldingBuyRequest();
+        request.setVarietyKey(varietyKey);
+        request.setShares(new BigDecimal(shares));
+        request.setCostPrice(new BigDecimal("1.0000"));
+        holdingService.buy(request);
     }
 
     /**
