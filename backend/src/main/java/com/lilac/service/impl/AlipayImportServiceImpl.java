@@ -10,6 +10,7 @@ import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.domain.entity.FundCatalog;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.ledger.HoldingChangeClassifier;
 import com.lilac.enums.AlipayAction;
 import com.lilac.enums.DividendMethod;
 import com.lilac.enums.HttpsCodeEnum;
@@ -87,6 +88,9 @@ public class AlipayImportServiceImpl implements AlipayImportService {
     private HoldingChangeMapper holdingChangeMapper;
 
     @Resource
+    private HoldingChangeClassifier changeClassifier;
+
+    @Resource
     private FundNetWorthService fundNetWorthService;
 
     /**
@@ -136,6 +140,9 @@ public class AlipayImportServiceImpl implements AlipayImportService {
         for (HoldingChange change : holdingChangeMapper.selectListByQuery(QueryWrapper.create())) {
             if (change.getVarietyKey() == null || change.getTradeNo() != null
                     && !change.getTradeNo().isBlank()) {
+                continue;
+            }
+            if (!changeClassifier.classify(change).isTrade()) {
                 continue;
             }
             if (change.getShares() == null || change.getUnitPrice() == null) {

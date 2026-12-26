@@ -17,6 +17,7 @@ import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.entity.Holding;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.ledger.HoldingChangeClassifier;
 import com.lilac.domain.ledger.HoldingLedgerReplayer;
 import com.lilac.domain.vo.HoldingBatchVO;
 import com.lilac.domain.vo.HoldingChangeVO;
@@ -29,6 +30,8 @@ import com.lilac.domain.vo.HoldingVarietyVO;
 import com.lilac.enums.DividendMethod;
 import com.lilac.enums.FundCategory;
 import com.lilac.enums.HoldingChangeType;
+import com.lilac.enums.HoldingRecordType;
+import com.lilac.enums.HoldingSourceType;
 import com.lilac.enums.HoldingStatus;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.enums.VarietyType;
@@ -135,6 +138,9 @@ public class HoldingServiceImpl implements HoldingService {
     private HoldingLedgerReplayer ledgerReplayer;
 
     @Resource
+    private HoldingChangeClassifier changeClassifier;
+
+    @Resource
     private EstimateCacheInvalidator estimateCacheInvalidator;
 
     /**
@@ -230,7 +236,8 @@ public class HoldingServiceImpl implements HoldingService {
         BigDecimal after = totalShares(varietyKey);
         // 备注只在真有说明时写；「身份回显」这类可由品种行推出的信息不再塞进留痕
         saveChange(varietyKey, HoldingChangeType.BUY, figure.shares(), figure.costPrice(), after,
-                holding.getOpenDate(), note, holding.getId(), null, request.getTradeNo());
+                holding.getOpenDate(), note, holding.getId(), null, request.getTradeNo(),
+                HoldingRecordType.TRADE, sourceTypeOf(request.getTradeNo()), null);
         // 补录的买入早于已有卖出时，那些卖出该扣哪一批会变，整只基金重放一遍
         if (backdated && ledgerReplayer.reconciles(varietyKey)) {
             ledgerReplayer.rebuildOrFail(varietyKey);
@@ -532,7 +539,8 @@ public class HoldingServiceImpl implements HoldingService {
             priceNote = request.getNote().strip() + "；" + priceNote;
         }
         saveChange(varietyKey, HoldingChangeType.SELL, sellShares, avgPrice, after,
-                tradeDate, priceNote, null, available, request.getTradeNo());
+                tradeDate, priceNote, null, available, request.getTradeNo(),
+                HoldingRecordType.TRADE, sourceTypeOf(request.getTradeNo()), null);
         log.info("卖出扣减 varietyKey={} shares={} 均价={} 卖出日={}", varietyKey, sellShares,
                 avgPrice, tradeDate);
         return listHolding(byVariety(varietyKey)).stream()
@@ -561,6 +569,8 @@ public class HoldingServiceImpl implements HoldingService {
                 ? request.getUnitPrice() : null);
         change.setOpenDate(tradeDate);
         change.setNote(clipNote(sellNote(request)));
+        change.setRecordType(HoldingRecordType.TRADE);
+        change.setSourceType(sourceTypeOf(change.getTradeNo()));
         holdingChangeMapper.insertSelective(change);
         return change;
     }
@@ -779,13 +789,15 @@ public class HoldingServiceImpl implements HoldingService {
             saveChange(holding.getVarietyKey(), HoldingChangeType.BUY, request.getShares(),
                     request.getCostPrice(), totalShares(holding.getVarietyKey()),
                     request.getOpenDate() == null ? oldOpenDate : request.getOpenDate(),
-                    auditNote, holding.getId());
+                    auditNote, holding.getId(), null, null,
+                    HoldingRecordType.CORRECTION, HoldingSourceType.SYSTEM, origin.getId());
         } else {
             // 早期批次没有买入留痕，回放看不见它；补一条真正的买入事件，而不是只写审计说明
             saveChange(holding.getVarietyKey(), HoldingChangeType.BUY, request.getShares(),
                     request.getCostPrice(), totalShares(holding.getVarietyKey()),
                     request.getOpenDate() == null ? oldOpenDate : request.getOpenDate(),
-                    "补录原始批次 " + holding.getId() + "：" + auditNote, holding.getId());
+                    "补录原始批次 " + holding.getId() + "：" + auditNote, holding.getId(), null, null,
+                    HoldingRecordType.TRADE, HoldingSourceType.SYSTEM, null);
             // 补完留痕后账本才完整，这一笔必须重放，否则批次与留痕脱节
             ledgerTrusted = true;
         }
@@ -817,8 +829,8 @@ public class HoldingServiceImpl implements HoldingService {
                 .eq(HoldingChange::getChangeType, HoldingChangeType.BUY)
                 .orderBy(HoldingChange::getId, true));
         for (HoldingChange row : rows) {
-            // 更正说明也挂在同一批次上，只有最早那条才是原始买入
-            if (row.getNote() == null || !row.getNote().startsWith("更正批次")) {
+            // 更正说明也挂在同一批次上，只有真实交易才是原始买入
+            if (changeClassifier.classify(row).isTrade()) {
                 return row;
             }
         }
@@ -843,15 +855,32 @@ public class HoldingServiceImpl implements HoldingService {
         BigDecimal sold = soldShares(holding);
         ThrowUtils.throwIf(sold.signum() > 0, HttpsCodeEnum.PARAMS_ERROR,
                 "该批次已卖出 " + plain(sold) + " 份，撤销会让卖出口径对不上，请改为更正份额");
-        // 撤销的是一笔买入，删掉原始买入留痕再回放，否则重放会把它又算回来
+        boolean ledgerTrusted = ledgerReplayer.reconciles(holding.getVarietyKey());
+        // 撤销说明必须指向原始买入留痕，原始记录本身保留供追溯
         HoldingChange origin = buyChangeOf(holding.getId());
         ThrowUtils.throwIf(origin == null, HttpsCodeEnum.PARAMS_ERROR,
                 "这一批次是早期录入、没有对应的买入留痕，无法安全撤销；请改用「更正」把份额改小");
-        holdingChangeMapper.deleteById(origin.getId());
-        // 只有账本与页面对得上才整只重放，老基金退回逻辑删除单批
-        if (!ledgerReplayer.rebuildIfConsistent(holding.getVarietyKey())) {
+        HoldingChange revocation = new HoldingChange();
+        revocation.setVarietyKey(holding.getVarietyKey());
+        revocation.setChangeType(HoldingChangeType.SELL);
+        revocation.setShares(holding.getShares());
+        revocation.setUnitPrice(origin.getUnitPrice() == null ? holding.getCostPrice() : origin.getUnitPrice());
+        revocation.setOpenDate(origin.getOpenDate() == null ? holding.getOpenDate() : origin.getOpenDate());
+        revocation.setHoldingId(holding.getId());
+        revocation.setRecordType(HoldingRecordType.REVOCATION);
+        revocation.setSourceType(HoldingSourceType.SYSTEM);
+        revocation.setRelatedChangeId(origin.getId());
+        revocation.setNote(clipNote("撤销录入错误的批次 " + holding.getId() + "（" + plain(holding.getShares())
+                + " 份 @ " + plain(holding.getCostPrice()) + " 元/份，买入 " + holding.getOpenDate() + "）"));
+        holdingChangeMapper.insertSelective(revocation);
+        // 只有原账本自洽才整只重放，老基金退回逻辑删除单批
+        if (ledgerTrusted) {
+            ledgerReplayer.rebuildOrFail(holding.getVarietyKey());
+        } else {
             holdingMapper.deleteById(holding.getId());
         }
+        revocation.setAfterShares(totalShares(holding.getVarietyKey()));
+        holdingChangeMapper.update(revocation);
         log.info("持仓批次已撤销 id={} key={} 留痕={}", holding.getId(), holding.getVarietyKey(),
                 origin.getId());
         return true;
@@ -875,6 +904,8 @@ public class HoldingServiceImpl implements HoldingService {
         HoldingChange change = holdingChangeMapper.selectOneById(request.getId());
         ThrowUtils.throwIf(change == null, HttpsCodeEnum.NOT_FOUND_ERROR,
                 "变动记录 " + request.getId() + " 不存在");
+        ThrowUtils.throwIf(!changeClassifier.classify(change).isTrade(), HttpsCodeEnum.PARAMS_ERROR,
+                "审计说明或待复核记录不能更正，请更正对应的原始交易");
         ThrowUtils.throwIf(request.getTradeDate() != null && request.getTradeDate().isAfter(LocalDate.now()),
                 HttpsCodeEnum.PARAMS_ERROR, "业务日期不能晚于今天");
 
@@ -899,7 +930,8 @@ public class HoldingServiceImpl implements HoldingService {
                 change.getAfterShares(), change.getOpenDate(),
                 "更正卖出记录 " + change.getId() + "：日期 " + oldDate + " → " + change.getOpenDate()
                         + "，净值 " + plain(oldPrice) + " → " + plain(change.getUnitPrice()),
-                null, change.getBeforeShares());
+                null, change.getBeforeShares(), null,
+                HoldingRecordType.CORRECTION, HoldingSourceType.SYSTEM, change.getId());
         // 卖出日改了，先进先出扣到哪一批也会变，整只基金按日期重放一遍
         if (request.getTradeDate() != null) {
             ledgerReplayer.rebuildIfConsistent(change.getVarietyKey());
@@ -963,6 +995,8 @@ public class HoldingServiceImpl implements HoldingService {
         HoldingChange change = holdingChangeMapper.selectOneById(request.getId());
         ThrowUtils.throwIf(change == null, HttpsCodeEnum.NOT_FOUND_ERROR,
                 "变动记录 " + request.getId() + " 不存在");
+        ThrowUtils.throwIf(!changeClassifier.classify(change).isTrade(), HttpsCodeEnum.PARAMS_ERROR,
+                "审计说明或待复核记录不能删除，请操作对应的原始交易");
         // 卖出已经按 FIFO 扣减过批次，直接删记录会让份额对不上，必须走撤销批次
         ThrowUtils.throwIf(change.getChangeType() == HoldingChangeType.SELL,
                 HttpsCodeEnum.PARAMS_ERROR,
@@ -1130,21 +1164,24 @@ public class HoldingServiceImpl implements HoldingService {
         List<HoldingChange> changes = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, varietyKey)
                 .orderBy(HoldingChange::getOpenDate, false));
-        BigDecimal buyTotal = changes.stream()
+        List<HoldingChange> trades = changes.stream()
+                .filter(change -> changeClassifier.classify(change).isTrade())
+                .toList();
+        BigDecimal buyTotal = trades.stream()
                 .filter(change -> change.getChangeType() == HoldingChangeType.BUY)
                 .map(HoldingChange::getShares)
                 .filter(Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal sellTotal = changes.stream()
+        BigDecimal sellTotal = trades.stream()
                 .filter(change -> change.getChangeType() == HoldingChangeType.SELL)
                 .map(HoldingChange::getShares)
                 .filter(Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         row.setBuySharesTotal(buyTotal);
         row.setSellSharesTotal(sellTotal);
-        row.setLastOpenDate(changes.isEmpty() ? null : changes.get(0).getOpenDate());
+        row.setLastOpenDate(trades.isEmpty() ? null : trades.get(0).getOpenDate());
         row.setNote("已清仓：累计买入 " + plain(buyTotal) + " 份、卖出 " + plain(sellTotal)
-                + " 份，共 " + changes.size() + " 条变动记录");
+                + " 份，共 " + trades.size() + " 条变动记录");
         return row;
     }
 
@@ -1164,6 +1201,14 @@ public class HoldingServiceImpl implements HoldingService {
                 .orderBy(HoldingChange::getId, false)
                 .limit(limit));
         List<HoldingChangeVO> result = BeanUtil.copyToList(rows, HoldingChangeVO.class);
+        for (int i = 0; i < rows.size(); i++) {
+            HoldingChangeClassifier.Classification classification = changeClassifier.classify(rows.get(i));
+            HoldingChangeVO vo = result.get(i);
+            vo.setRecordType(classification.recordType());
+            vo.setSourceType(classification.sourceType());
+            vo.setRelatedChangeId(classification.relatedChangeId());
+            vo.setNeedsReview(classification.needsReview());
+        }
         fillVarietyNames(result);
         return result;
     }
@@ -1639,19 +1684,18 @@ public class HoldingServiceImpl implements HoldingService {
                 .eq(HoldingChange::getHoldingId, holding.getId())
                 .eq(HoldingChange::getChangeType, HoldingChangeType.BUY)
                 .orderBy(HoldingChange::getId, true));
-        if (!changes.isEmpty() && changes.get(0).getShares() != null) {
+        HoldingChange original = changes.stream()
+                .filter(change -> changeClassifier.classify(change).isTrade())
+                .findFirst().orElse(null);
+        if (original != null && original.getShares() != null) {
             // 买入留痕的份额就是该批次最初的份额，卖出会就地扣减 holding.shares
-            return changes.get(0).getShares().subtract(holding.getShares()).max(BigDecimal.ZERO);
+            return original.getShares().subtract(holding.getShares()).max(BigDecimal.ZERO);
         }
         // 老批次没有买入留痕：只有在该品种从未卖出过时才能确认这批没被扣减
-        long sells = holdingChangeMapper.selectCountByQuery(QueryWrapper.create()
+        List<HoldingChange> sells = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, holding.getVarietyKey())
-                .eq(HoldingChange::getChangeType, HoldingChangeType.SELL)
-                .isNotNull(HoldingChange::getNote)
-                .notLike(HoldingChange::getNote, "撤销录入错误的批次")
-                .notLike(HoldingChange::getNote, "更正批次")
-                .notLike(HoldingChange::getNote, "基金转换转入"));
-        if (sells > 0) {
+                .eq(HoldingChange::getChangeType, HoldingChangeType.SELL));
+        if (sells.stream().anyMatch(change -> changeClassifier.classify(change).isTrade())) {
             throw new BusinessException(HttpsCodeEnum.PARAMS_ERROR,
                     "该品种已有卖出记录，但这一批次是早期录入、无法确认是否被扣减，请改用「更正」修改份额与成本");
         }
@@ -1659,58 +1703,26 @@ public class HoldingServiceImpl implements HoldingService {
     }
 
     /**
-     * 写入一条变动历史
+     * 写入一条带结构化用途与来源的变动历史
      *
-     * @param varietyKey 品种业务主键
-     * @param type       变动类型
-     * @param shares     变动份额
-     * @param unitPrice  成交单价
-     * @param after      变动后合计份额
-     * @param openDate   业务日期，买入为建仓日期，卖出为卖出日期
-     * @param note       备注
-     * @param holdingId  对应的持仓批次主键，可为空
-     */
-    private void saveChange(String varietyKey, HoldingChangeType type, BigDecimal shares, BigDecimal unitPrice,
-                            BigDecimal after, LocalDate openDate, String note, Long holdingId) {
-        saveChange(varietyKey, type, shares, unitPrice, after, openDate, note, holdingId, null);
-    }
-
-    /**
-     * 写入一条变动历史，卖出额外带出卖出前的合计份额
-     *
-     * @param varietyKey    品种业务主键
-     * @param type          变动类型
-     * @param shares        变动份额
-     * @param unitPrice     成交单价
-     * @param after         变动后合计份额
-     * @param openDate      业务日期，买入为建仓日期，卖出为卖出日期
-     * @param note          备注
-     * @param holdingId     对应的持仓批次主键，可为空
-     * @param beforeShares  卖出前的合计份额，买入传 null
+     * @param varietyKey      品种业务主键
+     * @param type            变动类型
+     * @param shares          变动份额
+     * @param unitPrice       成交单价
+     * @param after           变动后合计份额
+     * @param openDate        业务日期
+     * @param note            展示备注
+     * @param holdingId       对应的持仓批次主键，可为空
+     * @param beforeShares    卖出前的合计份额，买入传 null
+     * @param tradeNo         来源交易号，手工录入传 null
+     * @param recordType      记录用途
+     * @param sourceType      来源渠道
+     * @param relatedChangeId 审计说明指向的原始留痕主键，可为空
      */
     private void saveChange(String varietyKey, HoldingChangeType type, BigDecimal shares, BigDecimal unitPrice,
                             BigDecimal after, LocalDate openDate, String note, Long holdingId,
-                            BigDecimal beforeShares) {
-        saveChange(varietyKey, type, shares, unitPrice, after, openDate, note, holdingId, beforeShares, null);
-    }
-
-    /**
-     * 写入一条变动历史并记下来源交易号，账单导入时用它做跨次去重
-     *
-     * @param varietyKey    品种业务主键
-     * @param type          变动类型
-     * @param shares        变动份额
-     * @param unitPrice     成交单价
-     * @param after         变动后合计份额
-     * @param openDate      业务日期
-     * @param note          备注
-     * @param holdingId     对应的持仓批次主键，可为空
-     * @param beforeShares  卖出前的合计份额，买入传 null
-     * @param tradeNo       来源交易号，手工录入传 null
-     */
-    private void saveChange(String varietyKey, HoldingChangeType type, BigDecimal shares, BigDecimal unitPrice,
-                            BigDecimal after, LocalDate openDate, String note, Long holdingId,
-                            BigDecimal beforeShares, String tradeNo) {
+                            BigDecimal beforeShares, String tradeNo, HoldingRecordType recordType,
+                            HoldingSourceType sourceType, Long relatedChangeId) {
         HoldingChange change = new HoldingChange();
         change.setTradeNo(tradeNo == null || tradeNo.isBlank() ? null : tradeNo.strip());
         change.setVarietyKey(varietyKey);
@@ -1722,7 +1734,20 @@ public class HoldingServiceImpl implements HoldingService {
         change.setNote(clipNote(note));
         change.setHoldingId(holdingId);
         change.setBeforeShares(beforeShares);
+        change.setRecordType(recordType);
+        change.setSourceType(sourceType);
+        change.setRelatedChangeId(relatedChangeId);
         holdingChangeMapper.insertSelective(change);
+    }
+
+    /**
+     * 按交易号判断真实交易的来源渠道
+     *
+     * @param tradeNo 来源交易号
+     * @return 有交易号视为支付宝导入，否则为手工录入
+     */
+    private HoldingSourceType sourceTypeOf(String tradeNo) {
+        return tradeNo == null || tradeNo.isBlank() ? HoldingSourceType.MANUAL : HoldingSourceType.ALIPAY_IMPORT;
     }
 
     /**

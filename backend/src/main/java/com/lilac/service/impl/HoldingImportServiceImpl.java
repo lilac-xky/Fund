@@ -6,6 +6,7 @@ import com.lilac.domain.dto.holding.HoldingImportRow;
 import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.ledger.HoldingChangeClassifier;
 import com.lilac.domain.ledger.HoldingLedgerReplayer;
 import com.lilac.domain.vo.HoldingImportResultVO;
 import com.lilac.engine.EstimateCacheInvalidator;
@@ -85,6 +86,9 @@ public class HoldingImportServiceImpl implements HoldingImportService {
 
     @Resource
     private HoldingLedgerReplayer ledgerReplayer;
+
+    @Resource
+    private HoldingChangeClassifier changeClassifier;
 
     @Resource
     private EstimateCacheInvalidator estimateCacheInvalidator;
@@ -179,7 +183,7 @@ public class HoldingImportServiceImpl implements HoldingImportService {
             for (HoldingChange change : holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                     .eq(HoldingChange::getVarietyKey, key))) {
                 boolean noTradeNo = change.getTradeNo() == null || change.getTradeNo().isBlank();
-                if (noTradeNo && !isAuditNote(change.getNote())) {
+                if (noTradeNo && changeClassifier.classify(change).isTrade()) {
                     manual.add(change);
                 }
             }
@@ -330,20 +334,6 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         }
         return change.getShares().multiply(change.getUnitPrice())
                 .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
-    }
-
-    /**
-     * 判断备注是否为系统自动生成的审计说明行
-     *
-     * @param note 备注
-     * @return 审计说明返回 true
-     */
-    private boolean isAuditNote(String note) {
-        if (note == null) {
-            return false;
-        }
-        return note.startsWith("更正批次") || note.startsWith("更正卖出记录")
-                || note.startsWith("撤销录入错误的批次");
     }
 
     /**

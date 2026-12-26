@@ -34,17 +34,14 @@ public class HoldingLedgerReplayer {
 
     private static final int PRICE_SCALE = 4;
 
-    /**
-     * 自动更正类留痕的备注前缀，它们只是审计说明、不是新的买卖事件，回放时必须跳过
-     */
-    private static final List<String> SKIP_NOTE_PREFIXES = List.of(
-            "更正批次", "更正卖出记录", "撤销录入错误的批次");
-
     @Resource
     private HoldingChangeMapper holdingChangeMapper;
 
     @Resource
     private HoldingMapper holdingMapper;
+
+    @Resource
+    private HoldingChangeClassifier classifier;
 
     /**
      * 取某品种可用于回放的变动事件，按成交日与「同日先买后卖」排序
@@ -55,23 +52,31 @@ public class HoldingLedgerReplayer {
     public List<Event> events(String varietyKey) {
         List<HoldingChange> changes = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, varietyKey));
-        // 撤销批次追加的卖出留痕带着被撤销批次的主键，据此把原始买入也剔除
-        Set<Long> revoked = new HashSet<>();
+        // 撤销说明关联的原交易与批次一律从回放事件中剔除
+        Set<Long> revokedHoldings = new HashSet<>();
+        Set<Long> revokedChanges = new HashSet<>();
         for (HoldingChange change : changes) {
-            if (change.getChangeType() == HoldingChangeType.SELL && skipped(change.getNote())
-                    && change.getNote().startsWith("撤销录入错误的批次")
-                    && change.getHoldingId() != null) {
-                revoked.add(change.getHoldingId());
+            HoldingChangeClassifier.Classification classification = classifier.classify(change);
+            if (classification.recordType() != com.lilac.enums.HoldingRecordType.REVOCATION) {
+                continue;
+            }
+            if (change.getHoldingId() != null) {
+                revokedHoldings.add(change.getHoldingId());
+            }
+            if (classification.relatedChangeId() != null) {
+                revokedChanges.add(classification.relatedChangeId());
             }
         }
         // 老留痕的 openDate 早于该列上线，只能退回录入日，否则回放会产出无日期的批次
         Map<Long, LocalDate> holdingDates = holdingDatesOf(changes);
         List<Event> events = new ArrayList<>();
         for (HoldingChange change : changes) {
-            if (skipped(change.getNote())) {
+            if (!classifier.classify(change).isTrade()) {
                 continue;
             }
-            if (change.getChangeType() == HoldingChangeType.BUY && revoked.contains(change.getHoldingId())) {
+            if (change.getChangeType() == HoldingChangeType.BUY
+                    && ((change.getHoldingId() != null && revokedHoldings.contains(change.getHoldingId()))
+                    || revokedChanges.contains(change.getId()))) {
                 continue;
             }
             if (change.getShares() == null || change.getShares().signum() <= 0) {
@@ -138,24 +143,6 @@ public class HoldingLedgerReplayer {
             }
         }
         return dates;
-    }
-
-    /**
-     * 判断备注是否属于自动更正留痕，这类行不参与回放
-     *
-     * @param note 备注
-     * @return 需要跳过返回 true
-     */
-    private boolean skipped(String note) {
-        if (note == null) {
-            return false;
-        }
-        for (String prefix : SKIP_NOTE_PREFIXES) {
-            if (note.startsWith(prefix)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -304,7 +291,7 @@ public class HoldingLedgerReplayer {
                 .eq(HoldingChange::getVarietyKey, varietyKey)
                 .eq(HoldingChange::getChangeType, HoldingChangeType.SELL));
         for (HoldingChange sell : sells) {
-            if (skipped(sell.getNote())) {
+            if (!classifier.classify(sell).isTrade()) {
                 continue;
             }
             if (sell.getOpenDate() == null || !sell.getOpenDate().isBefore(date)) {

@@ -720,22 +720,23 @@
               class="app-change__type"
               :class="row.changeType === 'BUY' ? 'app-change__type--buy' : 'app-change__type--sell'"
             >
-              {{ row.changeType === 'BUY' ? '买入' : '卖出' }}
+              {{ recordTypeLabel(row) }}
             </span>
             <div class="app-change__tx">
               <b>{{ fmt(row.shares) }} 份 · 净值 {{ fmt(row.unitPrice) }}</b>
               <span v-if="row.amount != null" class="app-change__amt">
                 {{ fmtMoney(row.amount) }} 元
               </span>
-              <span v-if="row.openDate" class="app-change__bizdate">
-                {{ row.changeType === 'BUY' ? '买入' : '卖出' }} {{ row.openDate }}
-              </span>
+              <span v-if="row.openDate" class="app-change__bizdate">{{ row.openDate }}</span>
               <span class="app-change__note">{{ row.note }}</span>
+              <span v-if="row.needsReview" class="app-change__note">
+                用途无法确认，请复核原始记录后再操作
+              </span>
             </div>
             <span class="app-change__ops">
-              <!-- 更正只排除自动生成的说明行；导入的买入没有备注，按 note 判断会把它们挡掉 -->
+              <!-- 更正与删除只对后端确认的真实交易开放 -->
               <button
-                v-if="!isAuditNote(row)"
+                v-if="canEditChange(row)"
                 type="button"
                 class="app-cell__link"
                 @click="startEditChange(row)"
@@ -743,7 +744,7 @@
                 更正
               </button>
               <button
-                v-if="row.changeType === 'BUY' && !isAuditNote(row)"
+                v-if="row.changeType === 'BUY' && canEditChange(row)"
                 type="button"
                 class="app-cell__link"
                 @click="onDeleteChange(row)"
@@ -1047,6 +1048,12 @@ const catalog = ref<API.FundCatalogStatusVO>({})
  */
 type HoldingVarietyDisplay = API.HoldingVarietyVO
 
+/** 接口新增分类字段的本地扩展，等待 Apifox 重新生成后删除 */
+type HoldingChangeDisplay = API.HoldingChangeVO & {
+  recordType?: 'TRADE' | 'CORRECTION' | 'REVOCATION' | 'UNKNOWN'
+  needsReview?: boolean
+}
+
 /**
  * 一条持仓批次
  *
@@ -1113,7 +1120,7 @@ const convertTargets = computed(() =>
 
 /** 变动历史弹层状态 */
 const historyOf = ref<API.HoldingVarietyVO | null>(null)
-const historyRows = ref<API.HoldingChangeVO[]>([])
+const historyRows = ref<HoldingChangeDisplay[]>([])
 
 /** 卖出记录更正状态，只改业务日期与订单净值 */
 const editingSell = ref<API.HoldingChangeVO | null>(null)
@@ -1581,18 +1588,27 @@ async function showChanges(item: API.HoldingVarietyVO): Promise<void> {
   }
 }
 
-/** 是否为系统自动生成的审计说明行，这类行不提供更正入口 */
-function isAuditNote(row: API.HoldingChangeVO): boolean {
-  const note = row.note ?? ''
-  return (
-    note.includes('更正批次') ||
-    note.includes('更正卖出记录') ||
-    note.includes('撤销录入错误的批次')
-  )
+/** 是否允许更正或删除，只认后端给出的结构化用途 */
+function canEditChange(row: HoldingChangeDisplay): boolean {
+  return row.recordType === 'TRADE' && !row.needsReview
+}
+
+/** 历史行用途标签，真实交易沿用买入或卖出文案 */
+function recordTypeLabel(row: HoldingChangeDisplay): string {
+  if (row.recordType === 'CORRECTION') {
+    return '审计更正'
+  }
+  if (row.recordType === 'REVOCATION') {
+    return '撤销说明'
+  }
+  if (row.recordType === 'UNKNOWN' || row.needsReview) {
+    return '待复核'
+  }
+  return row.recordType === 'TRADE' ? (row.changeType === 'BUY' ? '买入' : '卖出') : '待确认'
 }
 
 /** 进入更正态，买入与卖出共用一套表单，字段按类型显隐 */
-function startEditChange(row: API.HoldingChangeVO): void {
+function startEditChange(row: HoldingChangeDisplay): void {
   editingSell.value = row
   sellEditDate.value = row.openDate ?? ''
   sellEditPrice.value = row.unitPrice != null ? String(row.unitPrice) : ''

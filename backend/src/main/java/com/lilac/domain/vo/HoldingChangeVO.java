@@ -1,6 +1,8 @@
 package com.lilac.domain.vo;
 
 import com.lilac.enums.HoldingChangeType;
+import com.lilac.enums.HoldingRecordType;
+import com.lilac.enums.HoldingSourceType;
 import lombok.Data;
 
 import java.io.Serializable;
@@ -73,6 +75,26 @@ public class HoldingChangeVO implements Serializable {
      * 创建时间
      */
     private LocalDateTime createTime;
+
+    /**
+     * 记录用途：真实交易、审计更正、撤销说明或待复核
+     */
+    private HoldingRecordType recordType;
+
+    /**
+     * 来源渠道
+     */
+    private HoldingSourceType sourceType;
+
+    /**
+     * 审计说明指向的原始留痕主键
+     */
+    private Long relatedChangeId;
+
+    /**
+     * 旧记录用途无法确认，需要人工复核
+     */
+    private Boolean needsReview;
 
     private static final long serialVersionUID = 1L;
 }

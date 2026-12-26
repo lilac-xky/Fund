@@ -16,6 +16,7 @@ import com.lilac.domain.vo.LessonTrialVO;
 import com.lilac.domain.vo.VarietyVO;
 import com.lilac.enums.FundCategory;
 import com.lilac.enums.HoldingChangeType;
+import com.lilac.enums.HoldingRecordType;
 import com.lilac.enums.LessonPattern;
 import com.lilac.enums.VarietyType;
 import com.lilac.service.BondMonitorService;
@@ -146,6 +147,9 @@ public class LessonAdviceServiceImpl implements LessonAdviceService {
             return items;
         }
         for (HoldingChangeVO change : changes) {
+            if (change.getRecordType() != HoldingRecordType.TRADE) {
+                continue;
+            }
             for (LessonAlertVO vo : checkOne(change, changes, plan)) {
                 if (only == null || (vo.getPattern() != null && vo.getPattern().equals(only.name()))) {
                     items.add(vo);
@@ -271,6 +275,7 @@ public class LessonAdviceServiceImpl implements LessonAdviceService {
     private HoldingChangeVO sameDaySell(HoldingChangeVO buy, List<HoldingChangeVO> all) {
         for (HoldingChangeVO other : all) {
             if (other.getChangeType() == HoldingChangeType.SELL
+                    && other.getRecordType() == HoldingRecordType.TRADE
                     && other.getOpenDate() != null && other.getOpenDate().equals(buy.getOpenDate())
                     && !other.getVarietyKey().equals(buy.getVarietyKey())) {
                 return other;
@@ -356,7 +361,8 @@ public class LessonAdviceServiceImpl implements LessonAdviceService {
         LocalDate from = LocalDate.now().minusDays(days);
         List<HoldingChangeVO> matched = new ArrayList<>();
         for (HoldingChangeVO change : holdingService.listChanges(holdingQuery)) {
-            if (change.getOpenDate() == null || !change.getOpenDate().isBefore(from)) {
+            if (change.getRecordType() == HoldingRecordType.TRADE
+                    && change.getOpenDate() != null && !change.getOpenDate().isBefore(from)) {
                 matched.add(change);
             }
         }

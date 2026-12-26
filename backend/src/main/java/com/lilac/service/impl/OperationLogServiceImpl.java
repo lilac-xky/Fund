@@ -9,6 +9,7 @@ import com.lilac.domain.vo.OperationLogVO;
 import com.lilac.domain.vo.SendRecordVO;
 import com.lilac.domain.vo.VarietyVO;
 import com.lilac.enums.HoldingChangeType;
+import com.lilac.enums.HoldingRecordType;
 import com.lilac.report.CsvWriter;
 import com.lilac.service.HoldingService;
 import com.lilac.service.OperationLogService;
@@ -168,11 +169,15 @@ public class OperationLogServiceImpl implements OperationLogService {
             VarietyVO variety = varietyMap.get(change.getVarietyKey());
             OperationLogVO vo = new OperationLogVO();
             vo.setSource(SOURCE_CHANGE);
-            vo.setSourceLabel("买卖");
+            HoldingRecordType recordType = change.getRecordType() == null
+                    ? HoldingRecordType.UNKNOWN : change.getRecordType();
+            vo.setSourceLabel(recordType == HoldingRecordType.TRADE ? "买卖" : "审计");
             vo.setTradeDate(change.getOpenDate());
             vo.setHappenedAt(change.getCreateTime() == null
                     ? change.getOpenDate().atStartOfDay() : change.getCreateTime());
-            vo.setEventType(change.getChangeType() == HoldingChangeType.BUY ? "买入" : "卖出");
+            vo.setEventType(recordType == HoldingRecordType.TRADE
+                    ? (change.getChangeType() == HoldingChangeType.BUY ? "买入" : "卖出")
+                    : recordType.getLabel());
             vo.setVarietyKey(change.getVarietyKey());
             vo.setVarietyCode(variety == null ? null : variety.getVarietyCode());
             vo.setVarietyName(variety == null ? change.getVarietyName() : variety.getVarietyName());

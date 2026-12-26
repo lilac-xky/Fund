@@ -3,6 +3,7 @@ package com.lilac.service.impl;
 import com.lilac.domain.entity.Holding;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.ledger.HoldingChangeClassifier;
 import com.lilac.domain.vo.DuplicateCleanVO;
 import com.lilac.enums.HoldingChangeType;
 import com.lilac.mapper.HoldingChangeMapper;
@@ -37,6 +38,9 @@ public class DuplicateCleanServiceImpl implements DuplicateCleanService {
 
     @Resource
     private HoldingChangeMapper holdingChangeMapper;
+
+    @Resource
+    private HoldingChangeClassifier changeClassifier;
 
     @Resource
     private VarietyMapper varietyMapper;
@@ -137,6 +141,9 @@ public class DuplicateCleanServiceImpl implements DuplicateCleanService {
                 .orderBy(HoldingChange::getId, true));
         Map<String, List<HoldingChange>> grouped = new LinkedHashMap<>();
         for (HoldingChange change : all) {
+            if (!changeClassifier.classify(change).isTrade()) {
+                continue;
+            }
             grouped.computeIfAbsent(changeSignatureOf(change), key -> new ArrayList<>()).add(change);
         }
         int removed = 0;

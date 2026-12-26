@@ -58,6 +58,12 @@ public class SchemaColumnUpgrader implements ApplicationRunner {
                 "DECIMAL(20, 4) DEFAULT NULL COMMENT '卖出发生前的合计份额，供更正卖出时核对；买入行为空'");
         changeColumns.put("tradeNo",
                 "VARCHAR(64) DEFAULT NULL COMMENT '来源渠道的交易号，账单导入时写入，用于跨次导入去重；手工录入为空'");
+        changeColumns.put("recordType",
+                "VARCHAR(16) DEFAULT NULL COMMENT '记录用途 TRADE / CORRECTION / REVOCATION；旧记录为空由后端兼容分类'");
+        changeColumns.put("sourceType",
+                "VARCHAR(24) DEFAULT NULL COMMENT '来源渠道 MANUAL / ALIPAY_IMPORT / SYSTEM；旧记录为空'");
+        changeColumns.put("relatedChangeId",
+                "BIGINT DEFAULT NULL COMMENT '审计说明指向的原始留痕主键'");
         REQUIRED_COLUMNS.put("holding_change", changeColumns);
 
         Map<String, String> varietyColumns = new LinkedHashMap<>();
