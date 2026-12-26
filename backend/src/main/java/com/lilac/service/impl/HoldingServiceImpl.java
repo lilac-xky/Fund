@@ -4,6 +4,7 @@ import cn.hutool.core.bean.BeanUtil;
 import com.lilac.adapter.model.MarketQuote;
 import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.adapter.quote.MarketQuoteAdapter;
+import com.lilac.config.FundClock;
 import com.lilac.engine.EstimateCacheInvalidator;
 import com.lilac.engine.DividendCalculator;
 import com.lilac.domain.dto.holding.HoldingBatchUpdateRequest;
@@ -42,6 +43,7 @@ import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.FundSnapshotService;
 import com.lilac.service.HoldingService;
+import com.lilac.task.TradingDayCalendar;
 import com.lilac.utils.ThrowUtils;
 import com.mybatisflex.core.query.QueryWrapper;
 import jakarta.annotation.Resource;
@@ -141,6 +143,12 @@ public class HoldingServiceImpl implements HoldingService {
     private HoldingChangeClassifier changeClassifier;
 
     @Resource
+    private FundClock fundClock;
+
+    @Resource
+    private TradingDayCalendar tradingDayCalendar;
+
+    @Resource
     private EstimateCacheInvalidator estimateCacheInvalidator;
 
     /**
@@ -216,7 +224,7 @@ public class HoldingServiceImpl implements HoldingService {
                     "持仓已达 " + MAX_VARIETIES + " 只上限，请先清仓或分批处理");
         }
 
-        LocalDate openDate = request.getOpenDate() == null ? LocalDate.now() : request.getOpenDate();
+        LocalDate openDate = request.getOpenDate() == null ? fundClock.today() : request.getOpenDate();
         // 份额与成本价按「金额 → 当日净值」解析；手填份额的走原路径，成本价缺省也带当日净值
         BuyFigure figure = resolveBuyFigure(variety, request, openDate);
         ThrowUtils.throwIf(figure == null, HttpsCodeEnum.PARAMS_ERROR,
@@ -391,8 +399,8 @@ public class HoldingServiceImpl implements HoldingService {
         ThrowUtils.throwIf(sellShares == null || sellShares.signum() <= 0,
                 HttpsCodeEnum.PARAMS_ERROR, "卖出份额必须为正数");
         // 补录时可以指定过去的成交日，缺省仍是当天
-        LocalDate tradeDate = request.getTradeDate() == null ? LocalDate.now() : request.getTradeDate();
-        ThrowUtils.throwIf(tradeDate.isAfter(LocalDate.now()), HttpsCodeEnum.PARAMS_ERROR,
+        LocalDate tradeDate = request.getTradeDate() == null ? fundClock.today() : request.getTradeDate();
+        ThrowUtils.throwIf(tradeDate.isAfter(fundClock.today()), HttpsCodeEnum.PARAMS_ERROR,
                 "卖出日期不能晚于今天");
 
         BigDecimal available = totalShares(varietyKey);
@@ -659,7 +667,7 @@ public class HoldingServiceImpl implements HoldingService {
         if (variety == null) {
             return null;
         }
-        LocalDate tradeDate = request.getTradeDate() == null ? LocalDate.now() : request.getTradeDate();
+        LocalDate tradeDate = request.getTradeDate() == null ? fundClock.today() : request.getTradeDate();
         List<FundNetWorthPoint> window = fundNetWorthService.listRange(variety.getVarietyCode(),
                 tradeDate.minusDays(NET_WORTH_SEARCH_BACK_DAYS), tradeDate.plusDays(NET_WORTH_SEARCH_AHEAD_DAYS));
         if (window.isEmpty()) {
@@ -906,7 +914,7 @@ public class HoldingServiceImpl implements HoldingService {
                 "变动记录 " + request.getId() + " 不存在");
         ThrowUtils.throwIf(!changeClassifier.classify(change).isTrade(), HttpsCodeEnum.PARAMS_ERROR,
                 "审计说明或待复核记录不能更正，请更正对应的原始交易");
-        ThrowUtils.throwIf(request.getTradeDate() != null && request.getTradeDate().isAfter(LocalDate.now()),
+        ThrowUtils.throwIf(request.getTradeDate() != null && request.getTradeDate().isAfter(fundClock.today()),
                 HttpsCodeEnum.PARAMS_ERROR, "业务日期不能晚于今天");
 
         // 买入直接改对应批次，卖出只改留痕口径（份额扣减已发生，重算会重写历史批次归属）
@@ -1587,7 +1595,7 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 净值序列，上游失败返回空列表
      */
     private List<FundNetWorthPoint> netWorthPoints(String fundCode) {
-        LocalDate start = LocalDate.now().minusDays(NET_WORTH_LOOKBACK_DAYS);
+        LocalDate start = fundClock.today().minusDays(NET_WORTH_LOOKBACK_DAYS);
         List<FundNetWorthPoint> points = fundNetWorthService.listRange(fundCode, start, null);
         // 库内没有净值是首次拉取，落后于应达日期是停机漏更，两者都触发节流刷新
         if (points.isEmpty() || isBehindSchedule(fundCode)) {
@@ -1617,18 +1625,14 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 应达日期
      */
     private LocalDate expectedNetWorthDate() {
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = fundClock.now();
         LocalDate date = now.toLocalDate();
         // 净值一般晚于 20 点公布，之前只能期望上一交易日的数据
         if (!now.toLocalTime().isAfter(NET_WORTH_EXPECTED_TIME)) {
             date = date.minusDays(1);
         }
-        // 周末与节假日没有净值，一路回退到最近的交易日
-        while (date.getDayOfWeek() == java.time.DayOfWeek.SATURDAY
-                || date.getDayOfWeek() == java.time.DayOfWeek.SUNDAY) {
-            date = date.minusDays(1);
-        }
-        return date;
+        // 周末与节假日没有净值，交给共享日历回退
+        return tradingDayCalendar.onOrBefore(date);
     }
 
     /**
@@ -1637,7 +1641,7 @@ public class HoldingServiceImpl implements HoldingService {
      * @param fundCode 6 位基金代码
      */
     private void refreshThrottled(String fundCode) {
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = fundClock.now();
         LocalDateTime next = syncThrottle.get(fundCode);
         if (next != null && next.isAfter(now)) {
             return;

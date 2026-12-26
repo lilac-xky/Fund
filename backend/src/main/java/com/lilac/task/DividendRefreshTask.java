@@ -1,6 +1,7 @@
 package com.lilac.task;
 
 import com.lilac.config.TaskProperties;
+import com.lilac.config.FundClock;
 import com.lilac.domain.vo.IndexDividendRefreshVO;
 import com.lilac.service.IndexDividendService;
 import jakarta.annotation.Resource;
@@ -23,6 +24,9 @@ public class DividendRefreshTask {
     @Resource
     private TaskProperties taskProperties;
 
+    @Resource
+    private FundClock fundClock;
+
     /**
      * 刷新全部红利基金跟踪指数的股息率，只刷不判断，取不到的仍走手工覆盖
      */
@@ -30,7 +34,7 @@ public class DividendRefreshTask {
         if (!taskProperties.isEnabled() || !taskProperties.isSchedulerEnabled()) {
             return;
         }
-        if (!tradingCalendar.isTradingDay(java.time.LocalDate.now())) {
+        if (!tradingCalendar.isTradingDay(fundClock.today())) {
             return;
         }
         try {

@@ -40,7 +40,7 @@ class TradingCalendarTest {
         points.put("PRE_CLOSE", pointOf("0 30 14 * * MON-FRI", "14:30"));
         points.put("EVENING", pointOf("0 0 20 * * MON-FRI", "20:00"));
         properties.setPoints(points);
-        calendar = new TradingCalendar(properties);
+        calendar = new TradingCalendar(properties, new TradingDayCalendar(properties));
     }
 
     /**

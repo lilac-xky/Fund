@@ -1,6 +1,7 @@
 package com.lilac.task;
 
 import com.lilac.config.TaskProperties;
+import com.lilac.config.FundClock;
 import com.lilac.domain.vo.SendRecordVO;
 import com.lilac.domain.vo.TaskOverviewVO;
 import com.lilac.domain.vo.TaskPointStatusVO;
@@ -21,7 +22,6 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -53,6 +53,8 @@ public class TaskOrchestrator {
 
     private final EstimateFormalBatchService estimateFormalBatchService;
 
+    private final FundClock fundClock;
+
     /**
      * 注入调度依赖，编排层只做时序与留痕，产出交给分派器
      *
@@ -64,12 +66,14 @@ public class TaskOrchestrator {
      * @param mailArchive          邮件留存，供总览带出未送达件
      * @param netWorthReadinessService 晚间净值就绪判定
      * @param estimateFormalBatchService 收盘前正式批次业务
+     * @param fundClock            业务时钟
      */
     public TaskOrchestrator(TaskProperties taskProperties, TradingCalendar tradingCalendar,
                             ClockGuard clockGuard, SendLedger sendLedger, TaskOutcomeDispatcher dispatcher,
                              com.lilac.mail.MailArchive mailArchive,
                              NetWorthReadinessService netWorthReadinessService,
-                             EstimateFormalBatchService estimateFormalBatchService) {
+                             EstimateFormalBatchService estimateFormalBatchService,
+                             FundClock fundClock) {
         this.taskProperties = taskProperties;
         this.tradingCalendar = tradingCalendar;
         this.clockGuard = clockGuard;
@@ -78,6 +82,7 @@ public class TaskOrchestrator {
         this.mailArchive = mailArchive;
         this.netWorthReadinessService = netWorthReadinessService;
         this.estimateFormalBatchService = estimateFormalBatchService;
+        this.fundClock = fundClock;
     }
 
     /**
@@ -527,6 +532,6 @@ public class TaskOrchestrator {
      * @return 当前时间
      */
     private LocalDateTime now() {
-        return LocalDateTime.now(ZoneId.of(taskProperties.getZone()));
+        return fundClock.now();
     }
 }
