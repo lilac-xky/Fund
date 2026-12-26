@@ -2,7 +2,7 @@ package com.lilac.domain;
 
 import com.lilac.config.FundClock;
 import com.lilac.config.TaskProperties;
-import com.lilac.service.impl.HoldingServiceImpl;
+import com.lilac.domain.holding.HoldingPortfolioQuery;
 import com.lilac.task.TradingDayCalendar;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -22,7 +22,7 @@ import static org.mockito.Mockito.when;
  */
 class HoldingNetWorthExpectedDateTest {
 
-    private HoldingServiceImpl service;
+    private HoldingPortfolioQuery service;
     private FundClock fundClock;
 
     /**
@@ -34,7 +34,7 @@ class HoldingNetWorthExpectedDateTest {
         properties.setHolidays(List.of("2026-10-01", "2026-10-02", "2026-10-05",
                 "2026-10-06", "2026-10-07"));
         fundClock = mock(FundClock.class);
-        service = new HoldingServiceImpl();
+        service = new HoldingPortfolioQuery();
         ReflectionTestUtils.setField(service, "fundClock", fundClock);
         ReflectionTestUtils.setField(service, "tradingDayCalendar", new TradingDayCalendar(properties));
     }
