@@ -18,6 +18,8 @@ import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.entity.Holding;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.holding.HoldingNetWorthRefresher;
+import com.lilac.domain.holding.HoldingTradeCalculator;
 import com.lilac.domain.ledger.HoldingChangeClassifier;
 import com.lilac.domain.ledger.HoldingLedgerReplayer;
 import com.lilac.domain.vo.HoldingBatchVO;
@@ -41,7 +43,6 @@ import com.lilac.mapper.HoldingChangeMapper;
 import com.lilac.mapper.HoldingMapper;
 import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.FundNetWorthService;
-import com.lilac.service.FundSnapshotService;
 import com.lilac.service.HoldingService;
 import com.lilac.task.TradingDayCalendar;
 import com.lilac.utils.ThrowUtils;
@@ -63,7 +64,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
@@ -86,29 +86,9 @@ public class HoldingServiceImpl implements HoldingService {
     private static final int NOTE_MAX_LENGTH = 255;
 
     /**
-     * 按需拉取净值的节流时长，分钟
-     */
-    private static final long SYNC_THROTTLE_MINUTES = 30;
-
-    /**
      * 净值公布的期望时刻，过了该时刻交易日当日净值应已可用
      */
     private static final LocalTime NET_WORTH_EXPECTED_TIME = LocalTime.of(20, 0);
-
-    /**
-     * 按需拉取的节流表，基金代码到下次允许拉取的时间
-     */
-    private final Map<String, LocalDateTime> syncThrottle = new ConcurrentHashMap<>();
-
-    /**
-     * 反解卖出净值日时向前回看的自然日数，卖出成交净值日可能早于账单日一两天
-     */
-    private static final int NET_WORTH_SEARCH_BACK_DAYS = 10;
-
-    /**
-     * 反解卖出净值日时向后推进的自然日数，15 点后下单会顺延到下一交易日
-     */
-    private static final int NET_WORTH_SEARCH_AHEAD_DAYS = 5;
 
     /**
      * 按金额反算出的份额超出可卖份额时，允许按可卖份额计的最大比例
@@ -128,9 +108,6 @@ public class HoldingServiceImpl implements HoldingService {
     private FundNetWorthService fundNetWorthService;
 
     @Resource
-    private FundSnapshotService fundSnapshotService;
-
-    @Resource
     private MarketQuoteAdapter marketQuoteAdapter;
 
     @Resource
@@ -147,6 +124,12 @@ public class HoldingServiceImpl implements HoldingService {
 
     @Resource
     private TradingDayCalendar tradingDayCalendar;
+
+    @Resource
+    private HoldingTradeCalculator tradeCalculator;
+
+    @Resource
+    private HoldingNetWorthRefresher netWorthRefresher;
 
     @Resource
     private EstimateCacheInvalidator estimateCacheInvalidator;
@@ -226,9 +209,9 @@ public class HoldingServiceImpl implements HoldingService {
 
         LocalDate openDate = request.getOpenDate() == null ? fundClock.today() : request.getOpenDate();
         // 份额与成本价按「金额 → 当日净值」解析；手填份额的走原路径，成本价缺省也带当日净值
-        BuyFigure figure = resolveBuyFigure(variety, request, openDate);
+        HoldingTradeCalculator.BuyFigure figure = tradeCalculator.resolveBuyFigure(variety, request, openDate);
         ThrowUtils.throwIf(figure == null, HttpsCodeEnum.PARAMS_ERROR,
-                noNetWorthReason(variety, openDate));
+                tradeCalculator.noNetWorthReason(variety, openDate));
         // 募集期买入的确认日会早于成立日，净值落在成立日，批次日期要跟着落到那天
         openDate = figure.openDate() == null ? openDate : figure.openDate();
         boolean backdated = ledgerReplayer.hasSellOnOrAfter(varietyKey, openDate);
@@ -256,132 +239,6 @@ public class HoldingServiceImpl implements HoldingService {
     }
 
     /**
-     * 解析买入的份额与成本价：手填份额以手填为准，只有金额时按当日或之前最近净值折算
-     *
-     * @param variety  品种
-     * @param request  买入请求
-     * @param openDate 建仓日期
-     * @return 份额、成本价与实际计价日，净值取不到且无法拉取时为 null
-     */
-    private BuyFigure resolveBuyFigure(Variety variety, HoldingBuyRequest request, LocalDate openDate) {
-        if (request.getShares() != null && request.getShares().signum() > 0
-                && request.getCostPrice() != null && request.getCostPrice().signum() > 0) {
-            return new BuyFigure(request.getShares(), request.getCostPrice(), null);
-        }
-        if (request.getAmount() == null || request.getAmount().signum() <= 0) {
-            // 只缺成本价：用当日净值补上，份额已有
-            if (request.getShares() != null && request.getShares().signum() > 0) {
-                FundNetWorthPoint point = netWorthForBuy(variety, openDate);
-                if (point == null || point.getUnitNetWorth() == null) {
-                    return null;
-                }
-                return new BuyFigure(request.getShares(), point.getUnitNetWorth(),
-                        pricedDate(point, openDate));
-            }
-            return null;
-        }
-        FundNetWorthPoint point = netWorthForBuy(variety, openDate);
-        if (point == null || point.getUnitNetWorth() == null) {
-            return null;
-        }
-        // 手填份额 + 金额：成本价由金额反推；只有金额：份额与成本价都由净值折算
-        if (request.getShares() != null && request.getShares().signum() > 0) {
-            return new BuyFigure(request.getShares(), request.getAmount()
-                    .divide(request.getShares(), PRICE_SCALE, RoundingMode.HALF_UP),
-                    pricedDate(point, openDate));
-        }
-        BigDecimal shares = request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
-        return new BuyFigure(shares, point.getUnitNetWorth(), pricedDate(point, openDate));
-    }
-
-    /**
-     * 取买入计价用的净值点：建仓日早于净值首日时说明基金还在募集期，按成立日净值（面值 1.0000）折算
-     *
-     * @param variety  品种
-     * @param openDate 建仓日期
-     * @return 净值点，取不到返回 null
-     */
-    private FundNetWorthPoint netWorthForBuy(Variety variety, LocalDate openDate) {
-        FundNetWorthPoint point = netWorthOnOrBefore(variety, openDate);
-        if (point != null) {
-            return point;
-        }
-        if (variety == null || variety.getVarietyCode() == null) {
-            return null;
-        }
-        // 库内首条净值就是成立日净值，募集期认购按它折算
-        List<FundNetWorthPoint> head = fundNetWorthService.listRange(variety.getVarietyCode(), null, openDate.plusDays(30));
-        if (head.isEmpty()) {
-            return null;
-        }
-        FundNetWorthPoint first = head.get(0);
-        return first.getNetWorthDate() != null && first.getNetWorthDate().isAfter(openDate) ? first : null;
-    }
-
-    /**
-     * 取实际计价日：净值日晚于确认日说明基金当时还没成立，批次日期要落到净值日
-     *
-     * @param point    计价用的净值点
-     * @param openDate 请求的确认日
-     * @return 计价日，与确认日一致时返回 null 表示无需改动
-     */
-    private LocalDate pricedDate(FundNetWorthPoint point, LocalDate openDate) {
-        if (point.getNetWorthDate() == null || !point.getNetWorthDate().isAfter(openDate)) {
-            return null;
-        }
-        log.info("确认日 {} 早于该基金净值首日 {}，按净值的计价日建仓", openDate, point.getNetWorthDate());
-        return point.getNetWorthDate();
-    }
-
-    /**
-     * 拼「取不到净值」的可读原因，区分基金当时尚未成立与纯粹缺数据
-     *
-     * @param variety  品种
-     * @param openDate 建仓日期
-     * @return 原因
-     */
-    private String noNetWorthReason(Variety variety, LocalDate openDate) {
-        LocalDate earliest = variety == null || variety.getVarietyCode() == null
-                ? null : fundNetWorthService.earliestDate(variety.getVarietyCode());
-        // 净值首日晚于建仓日，说明这一天基金还不存在，让使用者改日期而不是去等净值
-        if (earliest != null && earliest.isAfter(openDate)) {
-            return "该基金净值自 " + earliest + " 起才有（多为新基金成立日），" + openDate
-                    + " 尚未成立，无法按金额折算；请确认这笔的确认日，或手填份额与成本价";
-        }
-        return "库内没有 " + openDate + " 当日或之前的净值，无法按金额折算；"
-                + "请打开一次持仓总览拉取净值，或直接手填份额与成本价";
-    }
-
-    /**
-     * 取建仓日当日或之前最近的一个净值点；库内没有更晚数据时先拉一次上游
-     *
-     * @param variety  品种
-     * @param openDate 建仓日期
-     * @return 净值点，取不到返回 null
-     */
-    private FundNetWorthPoint netWorthOnOrBefore(Variety variety, LocalDate openDate) {
-        String code = variety.getVarietyCode();
-        List<FundNetWorthPoint> points = fundNetWorthService.listRange(code, openDate.minusDays(30), openDate);
-        if (!points.isEmpty()) {
-            return points.get(points.size() - 1);
-        }
-        LocalDate latest = fundNetWorthService.latestDate(code);
-        // 库内数据晚于建仓日也会落空（补录很早的日期），这种情况不值得打上游
-        if (latest != null && !latest.isBefore(openDate)) {
-            return null;
-        }
-        refreshThrottled(code);
-        points = fundNetWorthService.listRange(code, openDate.minusDays(30), openDate);
-        return points.isEmpty() ? null : points.get(points.size() - 1);
-    }
-
-    /**
-     * 买入解析结果，计价日为 null 表示沿用请求里的建仓日
-     */
-    private record BuyFigure(BigDecimal shares, BigDecimal costPrice, LocalDate openDate) {
-    }
-
-    /**
      * 卖出按先进先出扣减持仓，扣完置为已清仓并逐笔留痕
      *
      * @param request 卖出请求
@@ -395,7 +252,7 @@ public class HoldingServiceImpl implements HoldingService {
         String varietyKey = trimKey(request.getVarietyKey());
         ThrowUtils.throwIf(varietyKey == null, HttpsCodeEnum.PARAMS_ERROR, "品种业务主键不能为空");
         // 支付宝订单只有金额，缺份额时按卖出日与附近的净值反解出份额与成交净值
-        BigDecimal sellShares = resolveSellShares(request, varietyKey);
+        BigDecimal sellShares = tradeCalculator.resolveSellShares(request, varietyKey);
         ThrowUtils.throwIf(sellShares == null || sellShares.signum() <= 0,
                 HttpsCodeEnum.PARAMS_ERROR, "卖出份额必须为正数");
         // 补录时可以指定过去的成交日，缺省仍是当天
@@ -646,110 +503,6 @@ public class HoldingServiceImpl implements HoldingService {
         log.info("按金额反算的份额小幅超出，按已建仓份额处理 varietyKey={} 反算={} 可卖={}",
                 varietyKey, plain(sellShares), plain(sellable));
         return sellable;
-    }
-
-    /**
-     * 解析卖出份额：手填份额优先，只有金额时在成交日附近反解出「回乘金额对得上」的净值日
-     *
-     * @param request    卖出请求
-     * @param varietyKey 品种业务主键
-     * @return 份额，无法确定返回 null
-     */
-    private BigDecimal resolveSellShares(HoldingSellRequest request, String varietyKey) {
-        if (request.getShares() != null && request.getShares().signum() > 0) {
-            return request.getShares();
-        }
-        if (request.getAmount() == null || request.getAmount().signum() <= 0) {
-            return null;
-        }
-        Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
-                .eq(Variety::getVarietyKey, varietyKey));
-        if (variety == null) {
-            return null;
-        }
-        LocalDate tradeDate = request.getTradeDate() == null ? fundClock.today() : request.getTradeDate();
-        List<FundNetWorthPoint> window = fundNetWorthService.listRange(variety.getVarietyCode(),
-                tradeDate.minusDays(NET_WORTH_SEARCH_BACK_DAYS), tradeDate.plusDays(NET_WORTH_SEARCH_AHEAD_DAYS));
-        if (window.isEmpty()) {
-            FundNetWorthPoint point = netWorthOnOrBefore(variety, tradeDate);
-            if (point == null || point.getUnitNetWorth() == null || point.getUnitNetWorth().signum() <= 0) {
-                return null;
-            }
-            request.setUnitPrice(point.getUnitNetWorth());
-            return request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
-        }
-        // 这里不能用当前持有量过滤候选：份额正是要反解的未知数，反过来限制会让候选全落空
-        NavMatch match = matchNav(request.getAmount(), window, tradeDate);
-        if (match == null) {
-            // 反解不唯一时退回「成交日当日或之前最近净值」，与买入的折算口径一致
-            FundNetWorthPoint point = netWorthOnOrBefore(variety, tradeDate);
-            if (point == null || point.getUnitNetWorth() == null || point.getUnitNetWorth().signum() <= 0) {
-                return null;
-            }
-            request.setUnitPrice(point.getUnitNetWorth());
-            return request.getAmount().divide(point.getUnitNetWorth(), 2, RoundingMode.HALF_UP);
-        }
-        request.setUnitPrice(match.netWorth());
-        log.info("卖出净值日反解 varietyKey={} 账单日={} 成交净值日={} 净值={}", varietyKey, tradeDate,
-                match.date(), plain(match.netWorth()));
-        return match.shares();
-    }
-
-    /**
-     * 在净值窗口里找能回乘出账单金额的净值日，同分时取离成交日最近的
-     *
-     * @param amount    账单金额
-     * @param window    窗口内净值，按日期升序
-     * @param tradeDate 账单成交日
-     * @return 匹配结果，都对不上返回 null
-     */
-    private NavMatch matchNav(BigDecimal amount, List<FundNetWorthPoint> window, LocalDate tradeDate) {
-        NavMatch best = null;
-        for (FundNetWorthPoint point : window) {
-            BigDecimal nav = point.getUnitNetWorth();
-            if (nav == null || nav.signum() <= 0) {
-                continue;
-            }
-            BigDecimal shares = amount.divide(nav, 2, RoundingMode.HALF_UP);
-            if (shares.signum() <= 0) {
-                continue;
-            }
-            // 回乘必须回到账单金额到分，否则这个净值日只是「挨得近」而不是「成交的」
-            if (shares.multiply(nav).setScale(MONEY_SCALE, RoundingMode.HALF_UP)
-                    .subtract(amount).abs().compareTo(new BigDecimal("0.01")) > 0) {
-                continue;
-            }
-            NavMatch candidate = new NavMatch(point.getNetWorthDate(), nav, shares);
-            if (best == null || closer(candidate.date(), best.date(), tradeDate)) {
-                best = candidate;
-            }
-        }
-        return best;
-    }
-
-    /**
-     * 判断候选净值日是否比当前最优更贴近成交日
-     *
-     * @param candidate 候选日期
-     * @param current   当前最优日期
-     * @param tradeDate 成交日
-     * @return 更近返回 true
-     */
-    private boolean closer(LocalDate candidate, LocalDate current, LocalDate tradeDate) {
-        if (candidate == null) {
-            return false;
-        }
-        if (current == null) {
-            return true;
-        }
-        return Math.abs(candidate.toEpochDay() - tradeDate.toEpochDay())
-                < Math.abs(current.toEpochDay() - tradeDate.toEpochDay());
-    }
-
-    /**
-     * 卖出净值反解结果，净值日、净值与份额一起给出
-     */
-    private record NavMatch(LocalDate date, BigDecimal netWorth, BigDecimal shares) {
     }
 
     /**
@@ -1599,7 +1352,7 @@ public class HoldingServiceImpl implements HoldingService {
         List<FundNetWorthPoint> points = fundNetWorthService.listRange(fundCode, start, null);
         // 库内没有净值是首次拉取，落后于应达日期是停机漏更，两者都触发节流刷新
         if (points.isEmpty() || isBehindSchedule(fundCode)) {
-            refreshThrottled(fundCode);
+        netWorthRefresher.refreshThrottled(fundCode);
             return fundNetWorthService.listRange(fundCode, start, null);
         }
         return points;
@@ -1633,26 +1386,6 @@ public class HoldingServiceImpl implements HoldingService {
         }
         // 周末与节假日没有净值，交给共享日历回退
         return tradingDayCalendar.onOrBefore(date);
-    }
-
-    /**
-     * 按节流刷新净值增量，同一基金 30 分钟最多拉一次，失败也不反复重试
-     *
-     * @param fundCode 6 位基金代码
-     */
-    private void refreshThrottled(String fundCode) {
-        LocalDateTime now = fundClock.now();
-        LocalDateTime next = syncThrottle.get(fundCode);
-        if (next != null && next.isAfter(now)) {
-            return;
-        }
-        syncThrottle.put(fundCode, now.plusMinutes(SYNC_THROTTLE_MINUTES));
-        int added = fundSnapshotService.refreshNetWorth(fundCode);
-        if (added >= 0) {
-            log.info("持仓总览刷新净值 code={} 新增 {} 条", fundCode, added);
-        }
-        // 清掉过期节流项，避免长期驻留
-        syncThrottle.entrySet().removeIf(entry -> entry.getValue().isBefore(now));
     }
 
     /**
