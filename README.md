@@ -161,7 +161,7 @@ npm run format     # Prettier 格式化
 | 估算精度的实测依据 | [研究目录](docs/04-research/) |
 | 编码规范 | [规范目录](docs/05-conventions/) |
 | 某个功能具体怎么实现 | [功能文档索引](docs/06-features/README.md) |
-| 本轮重构的实现与验收 | [缓存隔离](docs/06-features/estimate/REFACTOR-P0-01-预估缓存隔离.md) · [正式批次](docs/06-features/estimate/REFACTOR-P0-02-正式预估批次.md) · [流水分类](docs/06-features/holding/REFACTOR-P0-03-结构化持仓流水.md) · [分支统一](docs/06-features/estimate/REFACTOR-P1-01-统一预估分支.md) · [日历时钟](docs/06-features/task/REFACTOR-P1-02-统一交易日历与时钟.md) · [成交计算](docs/06-features/holding/REFACTOR-P1-03-持仓成交计算抽取.md) · [导入拆分](docs/06-features/holding/REFACTOR-P1-04-导入分组与手工清理抽取.md) · [页面拆分](docs/06-features/web/REFACTOR-P1-05-拆分大型页面.md) |
+| 本轮重构的实现与验收 | [缓存隔离](docs/06-features/estimate/REFACTOR-P0-01-预估缓存隔离.md) · [正式批次](docs/06-features/estimate/REFACTOR-P0-02-正式预估批次.md) · [流水分类](docs/06-features/holding/REFACTOR-P0-03-结构化持仓流水.md) · [分支统一](docs/06-features/estimate/REFACTOR-P1-01-统一预估分支.md) · [日历时钟](docs/06-features/task/REFACTOR-P1-02-统一交易日历与时钟.md) · [成交计算](docs/06-features/holding/REFACTOR-P1-03-持仓成交计算抽取.md) · [导入拆分](docs/06-features/holding/REFACTOR-P1-04-导入分组与手工清理抽取.md) · [页面拆分](docs/06-features/web/REFACTOR-P1-05-拆分大型页面.md) · [查询装配](docs/06-features/holding/REFACTOR-P1-06-持仓查询装配抽取.md) |
 
 `docs/06-features/` 下有四十多份实现文档，按模块分目录，每份写完就不再回改——它记录的是**当时的决定和当时的取舍**，不是最新状态。要看现状以代码为准。
 
