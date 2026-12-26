@@ -46,7 +46,7 @@ class EstimateEngineTest {
         thresholds = new EstimateThresholds();
         engine = new EstimateEngine(new HoldingWeightCalculator(), new TierResolver(),
                 new ConfidenceResolver(), new ErrorHistoryCalculator(), new BondBaselineEstimator(),
-                thresholds);
+                thresholds, new EstimateBranchResolver());
     }
 
     /**

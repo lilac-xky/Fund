@@ -25,6 +25,7 @@ import com.lilac.engine.BetaRegressor;
 import com.lilac.engine.BondBaselineEstimator;
 import com.lilac.engine.BondMultiProxyEstimator;
 import com.lilac.engine.EstimateCache;
+import com.lilac.engine.EstimateBranchResolver;
 import com.lilac.engine.EstimateConverter;
 import com.lilac.engine.EstimateEngine;
 import com.lilac.engine.EstimateThresholds;
@@ -101,6 +102,9 @@ public class EstimateServiceImpl implements EstimateService {
 
     @Resource
     private EstimateCache estimateCache;
+
+    @Resource
+    private EstimateBranchResolver branchResolver;
 
     @Resource
     private EstimateTrackStore estimateTrackStore;
@@ -269,7 +273,7 @@ public class EstimateServiceImpl implements EstimateService {
         FundCatalog catalog = fundCatalogService.findByCode(variety.getVarietyCode());
         prepared.rawFundType = catalog == null ? null : catalog.getFundType();
         prepared.proxySymbol = benchmarkResolver.resolve(variety, prepared.rawFundType);
-        prepared.branch = preliminaryBranch(variety, prepared.proxySymbol, prepared.rawFundType);
+        prepared.branch = branchResolver.resolve(variety, prepared.proxySymbol, prepared.rawFundType);
         // 快照只为带出净值日期、持仓截止日与降级标记，取不到不影响指数类分支出数
         loadSnapshot(prepared, today);
         prepared.history = loadHistory(variety.getVarietyKey());
@@ -295,39 +299,6 @@ public class EstimateServiceImpl implements EstimateService {
             return Math.max(HISTORY_LOOKBACK_DAYS * 2, (int) Math.ceil(thresholds.getIndexBetaWindow() * 1.6));
         }
         return HISTORY_LOOKBACK_DAYS * 2;
-    }
-
-    /**
-     * 预判分支，与引擎内部规则保持一致，用于决定要不要取持仓
-     *
-     * @param variety     品种
-     * @param proxySymbol 代理标的
-     * @param rawFundType 原始类型
-     * @return 分支
-     */
-    private EstimateBranch preliminaryBranch(VarietyVO variety, String proxySymbol, String rawFundType) {
-        FundCategory category = variety.getCategory();
-        if (category == null || category == FundCategory.UNKNOWN) {
-            return EstimateBranch.UNAVAILABLE;
-        }
-        if (category == FundCategory.GOLD) {
-            return EstimateBranch.GOLD_PROXY;
-        }
-        if (category == FundCategory.BOND) {
-            return EstimateBranch.BOND_PROXY;
-        }
-        if (variety.getVarietyType() == com.lilac.enums.VarietyType.ETF) {
-            return EstimateBranch.INDEX_ONLY;
-        }
-        String rawType = rawFundType == null ? "" : rawFundType;
-        // ETF 联接的季报只有那只 ETF 与现金，个股加权必判覆盖率不足，与引擎同样改走指数直取
-        boolean linkFund = variety.getVarietyName() != null && variety.getVarietyName().contains("联接");
-        boolean dividendByIndex = category == FundCategory.DIVIDEND && linkFund;
-        if (rawType.startsWith("指数型") && (category != FundCategory.DIVIDEND || dividendByIndex)
-                && proxySymbol != null) {
-            return EstimateBranch.INDEX_ONLY;
-        }
-        return EstimateBranch.STOCK_WEIGHTED;
     }
 
     /**
