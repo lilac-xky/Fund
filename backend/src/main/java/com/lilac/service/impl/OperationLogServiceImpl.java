@@ -170,7 +170,7 @@ public class OperationLogServiceImpl implements OperationLogService {
             OperationLogVO vo = new OperationLogVO();
             vo.setSource(SOURCE_CHANGE);
             HoldingRecordType recordType = change.getRecordType() == null
-                    ? HoldingRecordType.UNKNOWN : change.getRecordType();
+                    ? HoldingRecordType.TRADE : change.getRecordType();
             vo.setSourceLabel(recordType == HoldingRecordType.TRADE ? "买卖" : "审计");
             vo.setTradeDate(change.getOpenDate());
             vo.setHappenedAt(change.getCreateTime() == null
