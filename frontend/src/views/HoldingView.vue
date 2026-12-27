@@ -153,19 +153,14 @@
             <div class="app-changes">
               <div v-if="!changes.length" class="app-changes__empty">暂无买入卖出记录</div>
               <div v-for="change in changes" :key="change.id" class="app-change">
-                <span
-                  class="app-change__type"
-                  :class="
-                    change.changeType === 'BUY' ? 'app-change__type--buy' : 'app-change__type--sell'
-                  "
-                >
-                  {{ change.changeType === 'BUY' ? '买入' : '卖出' }}
+                <span class="app-change__type" :class="recordTypeClass(change)">
+                  {{ recordTypeLabel(change) }}
                 </span>
                 <div class="app-change__tx">
                   <b>{{ change.varietyName ?? change.varietyKey }}</b>
                   <span>{{ fmt(change.shares) }} 份 · 净值 {{ fmt(change.unitPrice) }}</span>
                   <span v-if="change.openDate" class="app-change__bizdate">
-                    {{ change.changeType === 'BUY' ? '买入' : '卖出' }} {{ change.openDate }}
+                    {{ recordDateLabel(change) }} {{ change.openDate }}
                   </span>
                 </div>
                 <span class="app-change__time">{{ shortTime(change.createTime) }}</span>
@@ -275,6 +270,11 @@ import HoldingBatchDialog from '@/components/holding/HoldingBatchDialog.vue'
 import HoldingDividendDialog from '@/components/holding/HoldingDividendDialog.vue'
 import { ICONS } from '@/components/holding/holdingIcons'
 import { fmt, fmtMoney, shortTime } from '@/components/holding/holdingFormat'
+import {
+  recordDateLabel,
+  recordTypeClass,
+  recordTypeLabel,
+} from '@/components/holding/holdingChangeDisplay'
 import type {
   HoldingBatchOf,
   HoldingOverviewDisplay,

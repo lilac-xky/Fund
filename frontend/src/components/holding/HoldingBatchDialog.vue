@@ -123,11 +123,10 @@ async function onResetVariety(): Promise<void> {
   }
   resetting.value = true
   try {
-    // 生成层里 resetParams 有两份（参数重置与品种重置同名），TS 认成了 group 那份，这里按实际契约断言
     const result = await resetVarietyApi({
       varietyKey: key,
       clearEstimate: false,
-    } as unknown as API.resetParams)
+    })
     ElMessage.success(result.data ? String(result.data) : '已清空，可以重新录入')
     emit('close')
     emit('changed')

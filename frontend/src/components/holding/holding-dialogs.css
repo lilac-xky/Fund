@@ -102,6 +102,11 @@
   color: var(--acc);
 }
 
+.app-change__type--audit {
+  background: rgba(148, 163, 184, 0.14);
+  color: #8a919f;
+}
+
 .app-change__tx {
   flex: 1;
   min-width: 0;

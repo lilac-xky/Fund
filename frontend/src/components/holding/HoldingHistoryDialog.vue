@@ -5,10 +5,7 @@
       <div class="app-history">
         <div v-if="!historyRows.length" class="app-changes__empty">暂无记录</div>
         <div v-for="row in historyRows" :key="row.id" class="app-change">
-          <span
-            class="app-change__type"
-            :class="row.changeType === 'BUY' ? 'app-change__type--buy' : 'app-change__type--sell'"
-          >
+          <span class="app-change__type" :class="recordTypeClass(row)">
             {{ recordTypeLabel(row) }}
           </span>
           <div class="app-change__tx">
@@ -16,7 +13,12 @@
             <span v-if="row.amount != null" class="app-change__amt">
               {{ fmtMoney(row.amount) }} 元
             </span>
-            <span v-if="row.openDate" class="app-change__bizdate">{{ row.openDate }}</span>
+            <span v-if="row.openDate" class="app-change__bizdate">
+              {{ recordDateLabel(row) }} {{ row.openDate }}
+            </span>
+            <span v-if="tradeNoOf(row)" class="app-change__note">
+              交易号 {{ tradeNoOf(row) }}
+            </span>
             <span class="app-change__note">{{ row.note }}</span>
             <span v-if="row.needsReview" class="app-change__note">
               用途无法确认，请复核原始记录后再操作
@@ -97,7 +99,14 @@ import { ElMessage } from '@/ui/message'
 import AppButton from '@/ui/AppButton.vue'
 import AppInput from '@/ui/AppInput.vue'
 import { fmt, fmtMoney, shortTime } from './holdingFormat'
-import type { HoldingChangeDisplay, HoldingVarietyDisplay } from './holdingTypes'
+import {
+  canEditChange,
+  recordDateLabel,
+  recordTypeClass,
+  recordTypeLabel,
+  tradeNoOf,
+} from './holdingChangeDisplay'
+import type { HoldingVarietyDisplay } from './holdingTypes'
 
 const props = defineProps<{
   item: HoldingVarietyDisplay
@@ -109,9 +118,9 @@ const emit = defineEmits<{
 }>()
 
 /** 变动历史行，带 recordType 与 needsReview 的本地扩展 */
-const historyRows = ref<HoldingChangeDisplay[]>([])
+const historyRows = ref<API.HoldingChangeVO[]>([])
 /** 更正态，只改业务日期与订单净值，买入时可改份额 */
-const editingSell = ref<HoldingChangeDisplay | null>(null)
+const editingSell = ref<API.HoldingChangeVO | null>(null)
 const sellEditDate = ref('')
 const sellEditPrice = ref('')
 /** 买入更正时的份额，卖出更正不用这个字段 */
@@ -137,27 +146,8 @@ watch(
   { immediate: true },
 )
 
-/** 是否允许更正或删除，只认后端给出的结构化用途 */
-function canEditChange(row: HoldingChangeDisplay): boolean {
-  return row.recordType === 'TRADE' && !row.needsReview
-}
-
-/** 历史行用途标签，真实交易沿用买入或卖出文案 */
-function recordTypeLabel(row: HoldingChangeDisplay): string {
-  if (row.recordType === 'CORRECTION') {
-    return '审计更正'
-  }
-  if (row.recordType === 'REVOCATION') {
-    return '撤销说明'
-  }
-  if (row.recordType === 'UNKNOWN' || row.needsReview) {
-    return '待复核'
-  }
-  return row.recordType === 'TRADE' ? (row.changeType === 'BUY' ? '买入' : '卖出') : '待确认'
-}
-
 /** 进入更正态，买入与卖出共用一套表单，字段按类型显隐 */
-function startEditChange(row: HoldingChangeDisplay): void {
+function startEditChange(row: API.HoldingChangeVO): void {
   editingSell.value = row
   sellEditDate.value = row.openDate ?? ''
   sellEditPrice.value = row.unitPrice != null ? String(row.unitPrice) : ''
@@ -212,7 +202,7 @@ async function onSaveSellEdit(): Promise<void> {
 }
 
 /** 删除一条买入变动，卖出不支持直接删，后端会拒绝并说明原因 */
-async function onDeleteChange(row: HoldingChangeDisplay): Promise<void> {
+async function onDeleteChange(row: API.HoldingChangeVO): Promise<void> {
   if (row.id == null) {
     return
   }

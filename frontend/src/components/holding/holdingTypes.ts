@@ -3,12 +3,6 @@
 /** 持仓总览行的展示类型 */
 export type HoldingVarietyDisplay = API.HoldingVarietyVO
 
-/** 接口新增分类字段的本地扩展，等待 Apifox 重新生成后删除 */
-export type HoldingChangeDisplay = API.HoldingChangeVO & {
-  recordType?: 'TRADE' | 'CORRECTION' | 'REVOCATION' | 'UNKNOWN'
-  needsReview?: boolean
-}
-
 /** 一条持仓批次，主键按后端实际下发的字符串雪花 ID 声明 */
 export interface HoldingBatchVO {
   id?: string

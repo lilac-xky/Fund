@@ -9,25 +9,46 @@
       <AppButton size="sm" :disabled="dupLoading" @click="onPreviewDuplicate">
         {{ dupLoading ? '检查中…' : '检查重复批次' }}
       </AppButton>
-      <AppButton v-if="dupRows.length" size="sm" :disabled="dupCleaning" @click="onCleanDuplicate">
-        {{ dupCleaning ? '清理中…' : `清理 ${dupRows.length} 组重复` }}
+      <AppButton
+        v-if="reviewToken"
+        size="sm"
+        :disabled="!selectedCount || submittingDup"
+        @click="onConfirmDuplicate"
+      >
+        {{ submittingDup ? '清理中…' : `确认清理已选 ${selectedCount} 组` }}
       </AppButton>
       <span v-if="dupNote" class="app-importbar__note">{{ dupNote }}</span>
     </div>
 
     <div v-if="dupRows.length" class="app-orders">
-      <div v-for="row in dupRows" :key="`${row.varietyKey}-${row.keepId}`" class="app-order">
+      <div v-for="(row, index) in dupRows" :key="`${row.varietyKey}-${index}`" class="app-order">
         <div class="app-order__main">
           <div class="app-order__top">
             <b class="app-order__name">{{ row.varietyName }}</b>
-            <span class="app-order__action">重复 {{ row.count }} 条</span>
+            <span class="app-order__action">{{
+              row.reviewOnly ? '仅提示复核' : `疑似重复 ${row.count} 条`
+            }}</span>
             <span class="app-order__amount">{{ fmt(row.shares) }} 份</span>
           </div>
           <div class="app-order__meta">
             <span>成本价 {{ fmt(row.costPrice) }}</span>
             <span>买入 {{ row.openDate ?? '—' }}</span>
-            <span>保留最早一条，删 {{ (row.count ?? 1) - 1 }} 条</span>
+            <span v-if="row.reviewOnly">不可清理，请人工核对原始流水</span>
+            <span v-else>预计移除 {{ fmt(row.expectedRemoveShares) }} 份</span>
           </div>
+          <p v-if="row.reason" class="app-cell__sub">{{ row.reason }}</p>
+          <label v-if="!row.reviewOnly" class="app-check">
+            <input
+              type="checkbox"
+              :checked="selectedGroups.has(index)"
+              :disabled="submittingDup"
+              @change="toggleGroup(index, ($event.target as HTMLInputElement).checked)"
+            />
+            <span
+              >明确选择清理该组后续重复
+              {{ parseIds(row.removeIds).length }} 批（保留最早一批）</span
+            >
+          </label>
         </div>
       </div>
     </div>
@@ -70,8 +91,8 @@
 
 <script setup lang="ts">
 /** 已清仓品种列表：重复批次清理与清空记录入口 */
-import { ref } from 'vue'
-import { clean as duplicateClean, preview as duplicatePreview } from '@/api/maintenanceController'
+import { computed, ref } from 'vue'
+import { confirm as confirmDuplicate, review as reviewDuplicate } from '@/api/maintenanceController'
 import { reset as resetVarietyApi } from '@/api/varietyController'
 import { ElMessage } from '@/ui/message'
 import AppButton from '@/ui/AppButton.vue'
@@ -92,45 +113,88 @@ const emit = defineEmits<{
 /** 重复批次检查结果与进行态 */
 const dupRows = ref<API.DuplicateCleanVO[]>([])
 const dupLoading = ref(false)
-const dupCleaning = ref(false)
+const submittingDup = ref(false)
 const dupNote = ref('')
+const reviewToken = ref('')
+const expiresAt = ref('')
+const selectedGroups = ref(new Set<number>())
+const selectedCount = computed(() => selectedGroups.value.size)
 
 /** 检查重复批次，只读不写 */
 async function onPreviewDuplicate(): Promise<void> {
   dupLoading.value = true
   dupNote.value = ''
   try {
-    const result = await duplicatePreview()
-    dupRows.value = result.data ?? []
+    const result = await reviewDuplicate()
+    dupRows.value = result.data?.groups ?? []
+    reviewToken.value = result.data?.previewToken ?? ''
+    expiresAt.value = result.data?.expiresAt ?? ''
+    selectedGroups.value = new Set()
     dupNote.value = dupRows.value.length
-      ? `发现 ${dupRows.value.length} 组完全重复的批次，清理后每只基金只保留最早一条`
-      : '没有发现完全重复的批次'
+      ? `发现 ${dupRows.value.length} 组疑似重复；仅勾选可清理组并确认，预览有效期至 ${expiresAt.value || '稍后'}`
+      : '没有发现可核对或清理的重复批次'
   } catch {
     dupRows.value = []
+    reviewToken.value = ''
+    selectedGroups.value = new Set()
   } finally {
     dupLoading.value = false
   }
 }
 
-/** 执行清理，二次确认后才写库 */
-async function onCleanDuplicate(): Promise<void> {
-  if (!dupRows.value.length) {
+/** 明确切换要清理的分组，默认全部不选 */
+function toggleGroup(index: number, checked: boolean): void {
+  const next = new Set(selectedGroups.value)
+  if (checked) {
+    next.add(index)
+  } else {
+    next.delete(index)
+  }
+  selectedGroups.value = next
+}
+
+/** 解析服务端逗号分隔的字符串主键，不转 Number */
+function parseIds(text?: string): string[] {
+  return (text ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+/** 仅提交明确勾选分组的移除批次主键，成功后重新预览刷新 */
+async function onConfirmDuplicate(): Promise<void> {
+  if (!reviewToken.value || submittingDup.value || !selectedGroups.value.size) {
     return
   }
-  if (!window.confirm(`确认清理 ${dupRows.value.length} 组重复？每组只保留最早一条，其余删除。`)) {
+  const ids = [...selectedGroups.value].flatMap((index) =>
+    parseIds(dupRows.value[index]?.removeIds),
+  )
+  if (!ids.length) {
     return
   }
-  dupCleaning.value = true
+  if (
+    !window.confirm(
+      `确认清理明确选中的 ${selectedGroups.value.size} 组、共 ${ids.length} 个重复批次？将逐品种回放账本，不可撤销。`,
+    )
+  ) {
+    return
+  }
+  submittingDup.value = true
   try {
-    const result = await duplicateClean()
-    dupNote.value = result.data ?? '已清理'
-    dupRows.value = []
-    ElMessage.success(dupNote.value)
+    const result = await confirmDuplicate({
+      previewToken: reviewToken.value,
+      removeHoldingIds: ids,
+    })
+    ElMessage.success(result.data?.message ?? '已完成确认清理')
+    reviewToken.value = ''
+    await onPreviewDuplicate()
     emit('changed')
   } catch {
-    // request 层已弹出具体原因
+    reviewToken.value = ''
+    selectedGroups.value = new Set()
+    dupNote.value = '预览已失效、范围未通过或执行失败，请重新检查后核对；未重试删除'
   } finally {
-    dupCleaning.value = false
+    submittingDup.value = false
   }
 }
 
@@ -145,7 +209,7 @@ async function onResetClosed(item: HoldingVarietyDisplay): Promise<void> {
     return
   }
   try {
-    await resetVarietyApi({ varietyKey: key, clearEstimate: false } as unknown as API.resetParams)
+    await resetVarietyApi({ varietyKey: key, clearEstimate: false })
     ElMessage.success('已清空')
     emit('changed')
   } catch {
