@@ -12,6 +12,7 @@
       <div class="app-order__top">
         <b class="app-order__name">{{ row.fundName || '（未识别）' }}</b>
         <span class="app-order__action">{{ row.actionLabel }}</span>
+        <span v-if="manualRoleOf(row)" class="app-order__role">{{ manualRoleOf(row) }}</span>
         <span class="app-order__amount">{{ row.amount }} 元</span>
         <span v-if="row.autoConfirmed" class="app-order__status">免确认</span>
         <span class="app-order__status">{{ row.status }}</span>
@@ -28,6 +29,11 @@
       <!-- 账目风险：卖出金额大于买入、分红再投没记账，这两类必须在导入前处理 -->
       <p v-if="ledgerWarningOf(row)" class="app-order__reason app-order__reason--warn">
         {{ ledgerWarningOf(row) }}
+      </p>
+
+      <!-- 手工对应歧义：需要到确认栏选择对应账单或保留原流水 -->
+      <p v-if="manualMatchReasonOf(row)" class="app-order__reason app-order__reason--warn">
+        {{ manualMatchReasonOf(row) }}
       </p>
 
       <!-- 识别结果：直接告诉使用者「系统认为这是哪一只」，由他自己决定对不对 -->
@@ -107,6 +113,7 @@ import CandidateFundSelect from './CandidateFundSelect.vue'
 import ConvertFeeEditor from './ConvertFeeEditor.vue'
 import {
   ledgerWarningOf,
+  manualMatchReasonOf,
   onFeeChange,
   refundOf,
   rowKeyOf,
@@ -132,6 +139,7 @@ const {
   cancelCodeEntry,
   startCodeEntry,
   pickCandidate,
+  manualRoleOf,
 } = props.bill
 </script>
 
@@ -191,6 +199,14 @@ const {
   border-radius: 4px;
   background: var(--acc-soft);
   color: var(--acc);
+  font-size: 10.5px;
+}
+
+.app-order__role {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--hair-2);
+  color: var(--t2);
   font-size: 10.5px;
 }
 

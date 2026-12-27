@@ -6,15 +6,19 @@ export function messageOf(error: unknown): string {
 }
 
 /** 文件大小展示 */
-export function sizeText(size?: number): string {
-  if (size === undefined || size === null) {
+export function sizeText(size?: number | string): string {
+  if (size === undefined || size === null || size === '') {
     return '—'
   }
-  if (size < 1024) {
-    return `${size} B`
+  const bytes = typeof size === 'string' ? Number(size) : size
+  if (!Number.isFinite(bytes)) {
+    return '—'
   }
-  if (size < 1024 * 1024) {
-    return `${(size / 1024).toFixed(1)} KB`
+  if (bytes < 1024) {
+    return `${bytes} B`
   }
-  return `${(size / 1024 / 1024).toFixed(1)} MB`
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`
+  }
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }

@@ -10,9 +10,10 @@
         type="file"
         accept=".csv,.txt,text/csv,text/plain"
         class="app-upload__input"
+        :disabled="submitting"
         @change="onPickBill"
       />
-      <AppButton :disabled="importing" @click="openBillPicker">
+      <AppButton :disabled="importing || submitting" @click="openBillPicker">
         {{ importing ? '识别中…' : '选择账单文件' }}
       </AppButton>
       <span v-if="billName" class="app-upload__name">{{ billName }}</span>
@@ -45,13 +46,17 @@ const props = defineProps<{
   bill: BillImportState
 }>()
 
-const { billName, importing, importError, orders, pendingIdentities, onPickBill } = props.bill
+const { billName, importing, submitting, importError, orders, pendingIdentities, onPickBill } =
+  props.bill
 
 /** 隐藏的账单文件输入框，两个上传入口共用 */
 const billInput = ref<HTMLInputElement | null>(null)
 
 /** 打开账单文件选择 */
 function openBillPicker(): void {
+  if (importing.value || submitting.value) {
+    return
+  }
   billInput.value?.click()
 }
 </script>

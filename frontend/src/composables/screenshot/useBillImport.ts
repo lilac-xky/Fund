@@ -1,5 +1,5 @@
 /** 账单导入：预览识别、筛选勾选、身份确认、净值补拉与批量入库 */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { preview as previewBill } from '@/api/alipayImportController'
 import {
   confirm as confirmCandidate,
@@ -8,7 +8,7 @@ import {
 } from '@/api/fundController'
 import { importBatch } from '@/api/holdingController'
 import { ElMessage } from '@/ui/message'
-import { importFailHint, rowKeyOf, toImportRow } from './billRules'
+import { reconcileImportResult, rowKeyOf, toImportRow } from './billRules'
 import { messageOf } from './shared'
 
 /** 身份待确认栏里的一只基金，由多笔交易聚合而来 */
@@ -35,8 +35,65 @@ export interface PendingIdentity {
   resolvedHint?: string
 }
 
+/** 预览行上本轮新增的手工对应信息，待 Apifox 重新生成后并入生成类型 */
+type BillRowDetail = API.AlipayImportRow & {
+  manualReplaceCandidates?: ManualCandidateDetail[]
+  manualMatchReason?: string
+}
+
+/** 手工候选的预览明细，含候选交易号与分组方案 */
+type ManualCandidateDetail = API.ManualReplaceCandidate & {
+  tradeNos?: string[]
+  candidateSets?: { tradeNos?: string[] }[]
+  ambiguous?: boolean
+  reason?: string
+}
+
+/** 一条手工流水的一组可选账单对应方案 */
+export interface ManualMatchOption {
+  /** 该方案认领的账单交易号，单笔一项、汇总为完整一组 */
+  tradeNos: string[]
+  /** 方案涉及的账单行序号 */
+  seqs: number[]
+  /** 方案涉及的账单是否仍全部勾选 */
+  selected: boolean
+}
+
+/** 可明确勾选替换的手工流水候选，主键按字符串保留 */
+export interface ManualReplaceOption {
+  /** 字符串形式的手工流水主键，提交前不做 Number 转换 */
+  id: string
+  revision: string
+  /** 买入或卖出 */
+  changeType?: string
+  /** 业务日期 */
+  openDate?: string
+  /** 当时金额，元 */
+  amount?: number
+  /** 预计变化说明 */
+  impact?: string
+  /** 是否存在多个或共享候选，需要使用者明确选择 */
+  ambiguous: boolean
+  /** 歧义或选择说明 */
+  reason?: string
+  /** 可选的账单对应方案，默认不选 */
+  options: ManualMatchOption[]
+}
+
+/** 一条已选定的原手工流水与账单交易号对应关系 */
+export interface ReplaceChangeMatch {
+  /** 原手工流水主键，保持字符串 */
+  changeId: string
+  /** 原手工流水的预览版本 */
+  revision: string
+  /** 对应的账单交易号，单笔一项、汇总为完整一组 */
+  tradeNos: string[]
+}
+
 /** 管理账单导入的全部状态与操作 */
 export function useBillImport() {
+  /** 账单轮次：每次实际选择新文件都递增，异步结果只允许更新所属轮次 */
+  let activeRound = 0
   const billName = ref('')
   const importing = ref(false)
   const submitting = ref(false)
@@ -56,6 +113,9 @@ export function useBillImport() {
 
   /** 导入时是否以账单为准，先删掉所选基金的手工录入记录 */
   const replaceManual = ref(true)
+
+  /** 用户明确选择的手工流水对应关系，默认不选 */
+  const replaceChangeMatches = ref<ReplaceChangeMatch[]>([])
 
   /** 当前展开手填代码的标识，行内用 seq、身份栏用聚合键 */
   const codeEntrySeq = ref<string | number | null>(null)
@@ -197,6 +257,242 @@ export function useBillImport() {
     () => selectedInView.value > 0 && selectedInView.value < selectableInView.value.length,
   )
 
+  /** 当前筛选下看不见、但仍被勾选的行数 */
+  const hiddenSelectedCount = computed(() =>
+    Math.max(0, selectedSeqs.value.length - selectedInView.value),
+  )
+
+  /** 当前已选账单行涉及的手工流水候选，同一流水跨多行只列一次 */
+  const manualReplaceOptions = computed<ManualReplaceOption[]>(() => {
+    const seqByTradeNo = new Map<string, number>()
+    for (const row of orders.value as BillRowDetail[]) {
+      if (row.seq != null && typeof row.tradeNo === 'string' && row.tradeNo) {
+        seqByTradeNo.set(row.tradeNo, row.seq)
+      }
+    }
+    const groups = new Map<
+      string,
+      {
+        id: string
+        revision: string
+        changeType?: string
+        openDate?: string
+        amount?: number
+        impact?: string
+        ambiguous: boolean
+        reason?: string
+        optionTradeNos: string[][]
+        fallbackTradeNos: string[]
+        hasExplicitSets: boolean
+      }
+    >()
+    for (const row of orders.value as BillRowDetail[]) {
+      if (row.seq == null) {
+        continue
+      }
+      for (const candidate of row.manualReplaceCandidates ?? []) {
+        const id: unknown = candidate.id
+        const revision = candidate.revision
+        if (typeof id !== 'string' || !id || typeof revision !== 'string' || !revision) {
+          continue
+        }
+        let group = groups.get(id)
+        if (!group) {
+          group = {
+            id,
+            revision,
+            changeType: candidate.changeType,
+            openDate: candidate.openDate,
+            amount: candidate.amount,
+            impact: candidate.impact,
+            ambiguous: candidate.ambiguous === true,
+            reason: typeof candidate.reason === 'string' ? candidate.reason : undefined,
+            optionTradeNos: [],
+            fallbackTradeNos: [],
+            hasExplicitSets: false,
+          }
+          groups.set(id, group)
+        }
+        const sets = candidate.candidateSets ?? []
+        if (sets.length) {
+          group.hasExplicitSets = true
+          for (const set of sets) {
+            const tradeNos = (set.tradeNos ?? []).filter(
+              (tradeNo): tradeNo is string => typeof tradeNo === 'string' && !!tradeNo,
+            )
+            if (
+              tradeNos.length &&
+              !group.optionTradeNos.some((item) => sameTradeNos(item, tradeNos))
+            ) {
+              group.optionTradeNos.push(tradeNos)
+            }
+          }
+        } else if (typeof row.tradeNo === 'string' && row.tradeNo) {
+          if (!group.fallbackTradeNos.includes(row.tradeNo)) {
+            group.fallbackTradeNos.push(row.tradeNo)
+          }
+        }
+      }
+    }
+    const picked = new Set(selectedSeqs.value)
+    return [...groups.values()].flatMap((group) => {
+      const tradeNoSets = group.hasExplicitSets
+        ? group.optionTradeNos
+        : group.fallbackTradeNos.length
+          ? [group.fallbackTradeNos]
+          : []
+      const options: ManualMatchOption[] = tradeNoSets.map((tradeNos) => {
+        const seqs = tradeNos
+          .map((tradeNo) => seqByTradeNo.get(tradeNo))
+          .filter((seq): seq is number => seq != null)
+        return {
+          tradeNos: [...tradeNos],
+          seqs,
+          selected: seqs.length === tradeNos.length && seqs.every((seq) => picked.has(seq)),
+        }
+      })
+      if (!options.length) {
+        return []
+      }
+      return [
+        {
+          id: group.id,
+          revision: group.revision,
+          changeType: group.changeType,
+          openDate: group.openDate,
+          amount: group.amount,
+          impact: group.impact,
+          ambiguous: group.ambiguous,
+          reason: group.reason,
+          options,
+        },
+      ]
+    })
+  })
+
+  /** 比较两组交易号是否指向同一组账单，忽略顺序 */
+  function sameTradeNos(left: string[], right: string[]): boolean {
+    if (left.length !== right.length) {
+      return false
+    }
+    const a = [...left].sort()
+    const b = [...right].sort()
+    return a.every((value, index) => value === b[index])
+  }
+
+  /** 清理已失效的绑定：候选消失、版本变化或对应账单不再全部勾选 */
+  function pruneReplaceMatches(): void {
+    const optionById = new Map(manualReplaceOptions.value.map((item) => [item.id, item]))
+    replaceChangeMatches.value = replaceChangeMatches.value.filter((binding) => {
+      const option = optionById.get(binding.changeId)
+      if (!option || option.revision !== binding.revision) {
+        return false
+      }
+      const found = option.options.find((item) => sameTradeNos(item.tradeNos, binding.tradeNos))
+      return !!found && found.selected
+    })
+  }
+
+  watch(replaceManual, (enabled) => {
+    if (!enabled) {
+      replaceChangeMatches.value = []
+    }
+  })
+
+  watch([selectedSeqs, manualReplaceOptions], pruneReplaceMatches, { flush: 'post' })
+
+  /** 为一条手工流水选择或取消一组账单对应方案，同一条手工流水只保留一组 */
+  function toggleManualMatch(option: ManualReplaceOption, tradeNos: string[]): void {
+    if (!replaceManual.value) {
+      return
+    }
+    const chosen = option.options.find((item) => sameTradeNos(item.tradeNos, tradeNos))
+    if (!chosen || !chosen.selected) {
+      return
+    }
+    const exists = replaceChangeMatches.value.some(
+      (binding) => binding.changeId === option.id && sameTradeNos(binding.tradeNos, tradeNos),
+    )
+    if (exists) {
+      replaceChangeMatches.value = replaceChangeMatches.value.filter(
+        (binding) => !(binding.changeId === option.id && sameTradeNos(binding.tradeNos, tradeNos)),
+      )
+      return
+    }
+    replaceChangeMatches.value = [
+      ...replaceChangeMatches.value.filter((binding) => binding.changeId !== option.id),
+      { changeId: option.id, revision: option.revision, tradeNos: [...tradeNos] },
+    ]
+  }
+
+  /** 判断某条手工流水的某组账单方案是否已被选中 */
+  function isManualMatchSelected(changeId: string, tradeNos: string[]): boolean {
+    return replaceChangeMatches.value.some(
+      (binding) => binding.changeId === changeId && sameTradeNos(binding.tradeNos, tradeNos),
+    )
+  }
+
+  /** 判断某条手工流水的某组账单方案在确认页上的角色 */
+  function manualOptionRole(option: ManualReplaceOption, tradeNos: string[]): string {
+    if (!option.options.some((item) => sameTradeNos(item.tradeNos, tradeNos) && item.selected)) {
+      return ''
+    }
+    if (isManualMatchSelected(option.id, tradeNos)) {
+      return '替换手工记录'
+    }
+    if (option.options.some((item) => isManualMatchSelected(option.id, item.tradeNos))) {
+      return '作为独立交易导入'
+    }
+    return ''
+  }
+
+  /** 取某条账单行在本次替换选择中的角色，供逐行确认 */
+  function manualRoleOf(row: API.AlipayImportRow): string {
+    if (!replaceManual.value || typeof row.tradeNo !== 'string' || !row.tradeNo) {
+      return ''
+    }
+    const detail = row as BillRowDetail
+    if (
+      !(detail.manualReplaceCandidates?.length ?? 0) ||
+      !selectedSeqs.value.includes(row.seq ?? -1)
+    ) {
+      return ''
+    }
+    if (
+      replaceChangeMatches.value.some((binding) => binding.tradeNos.includes(row.tradeNo as string))
+    ) {
+      return '替换手工记录'
+    }
+    const ids = new Set(
+      (detail.manualReplaceCandidates ?? [])
+        .map((candidate) => candidate.id)
+        .filter((id): id is string => typeof id === 'string' && !!id),
+    )
+    return replaceChangeMatches.value.some((binding) => ids.has(binding.changeId))
+      ? '作为独立交易导入'
+      : ''
+  }
+
+  /** 品种变化后清掉该行不再可信的手工对应信息与绑定 */
+  function resetManualInfo(rows: API.AlipayImportRow[]): void {
+    const affected = new Set<string>()
+    for (const row of rows) {
+      if (typeof row.tradeNo === 'string' && row.tradeNo) {
+        affected.add(row.tradeNo)
+      }
+      const detail = row as BillRowDetail
+      detail.manualReplaceCandidates = undefined
+      detail.manualMatchReason = undefined
+      row.hasManualRecord = false
+      row.manualAmount = undefined
+    }
+    if (affected.size && replaceChangeMatches.value.length) {
+      replaceChangeMatches.value = replaceChangeMatches.value.filter((binding) =>
+        binding.tradeNos.every((tradeNo) => !affected.has(tradeNo)),
+      )
+    }
+  }
+
   /** 选中账单文件后上传识别，结果只进内存不写库 */
   async function onPickBill(event: Event): Promise<void> {
     const input = event.target as HTMLInputElement
@@ -206,12 +502,35 @@ export function useBillImport() {
     if (!file) {
       return
     }
+    if (submitting.value) {
+      return
+    }
+    const round = ++activeRound
     billName.value = file.name
+    orders.value = []
+    selectedSeqs.value = []
+    filterFund.value = ''
+    filterAction.value = ''
+    onlyImportable.value = false
+    onlyAutoConfirmed.value = false
+    onlyNeedsIdentity.value = false
+    hideImported.value = true
+    replaceManual.value = true
+    replaceChangeMatches.value = []
+    codeEntrySeq.value = null
+    codeEntry.value = ''
+    codeHint.value = ''
+    registering.value = new Set()
+    resolving.value = new Set()
+    pullingNav.value = false
     importError.value = ''
     submitNote.value = ''
     importing.value = true
     try {
       const result = await previewBill({}, file, { silent: true })
+      if (round !== activeRound) {
+        return
+      }
       orders.value = result.data ?? []
       // 默认只勾上识别完且能直接落库的行，其余留给人处理
       selectedSeqs.value = orders.value
@@ -223,11 +542,16 @@ export function useBillImport() {
         ElMessage.success(`识别出 ${orders.value.length} 条，请逐条确认`)
       }
     } catch (error) {
+      if (round !== activeRound) {
+        return
+      }
       orders.value = []
       selectedSeqs.value = []
       importError.value = `识别失败：${messageOf(error)}`
     } finally {
-      importing.value = false
+      if (round === activeRound) {
+        importing.value = false
+      }
     }
   }
 
@@ -236,7 +560,19 @@ export function useBillImport() {
     filterFund.value = ''
     filterAction.value = ''
     onlyImportable.value = false
+    onlyAutoConfirmed.value = false
+    onlyNeedsIdentity.value = false
     hideImported.value = true
+  }
+
+  /** 清掉会隐藏已勾选行的筛选，保留当前勾选 */
+  function revealSelected(): void {
+    filterFund.value = ''
+    filterAction.value = ''
+    onlyImportable.value = false
+    onlyAutoConfirmed.value = false
+    onlyNeedsIdentity.value = false
+    hideImported.value = false
   }
 
   /** 勾选或取消一行 */
@@ -269,6 +605,7 @@ export function useBillImport() {
 
   /** 给勾选行涉及的每只基金补拉净值，导入报缺净值后一键解决 */
   async function pullSelectedNetWorth(): Promise<void> {
+    const round = activeRound
     const picked = orders.value.filter(
       (row) => row.seq != null && selectedSeqs.value.includes(row.seq),
     )
@@ -286,6 +623,9 @@ export function useBillImport() {
     for (const code of codes) {
       try {
         const result = await refreshNetWorth({ fundCode: code })
+        if (round !== activeRound) {
+          return
+        }
         const added = result.data ?? 0
         if (added < 0) {
           failed.push(code)
@@ -295,6 +635,9 @@ export function useBillImport() {
       } catch (error) {
         failed.push(`${code}（${messageOf(error)}）`)
       }
+    }
+    if (round !== activeRound) {
+      return
     }
     pullingNav.value = false
     submitNote.value = failed.length
@@ -308,6 +651,7 @@ export function useBillImport() {
 
   /** 给某只已选定的基金补拉净值，缺净值导致导入失败时用它就地解决 */
   async function pullNetWorth(item: PendingIdentity): Promise<void> {
+    const round = activeRound
     const code = item.fundCode
     if (!code) {
       codeHint.value = '还没有代码，请先选定或手填代码'
@@ -318,6 +662,9 @@ export function useBillImport() {
     codeHint.value = ''
     try {
       const result = await refreshNetWorth({ fundCode: code, fundName: item.billName })
+      if (round !== activeRound) {
+        return
+      }
       const added = result.data ?? 0
       if (added < 0) {
         codeHint.value = `补拉 ${code} 的净值失败，请稍后再试或到持仓页手动补录`
@@ -328,21 +675,29 @@ export function useBillImport() {
           ? `已为 ${code} 补入 ${added} 条净值，可以重新导入`
           : `${code} 的净值已是最新，没有新增`
     } catch (error) {
-      codeHint.value = `补拉净值失败：${messageOf(error)}`
+      if (round === activeRound) {
+        codeHint.value = `补拉净值失败：${messageOf(error)}`
+      }
     } finally {
-      const next = new Set(resolving.value)
-      next.delete(key)
-      resolving.value = next
+      if (round === activeRound) {
+        const next = new Set(resolving.value)
+        next.delete(key)
+        resolving.value = next
+      }
     }
   }
 
   /** 多候选行选定一只基金，选定后该行才可勾选 */
   function pickCandidate(row: API.AlipayImportRow, fundCode: string): void {
     const candidate = (row.candidates ?? []).find((item) => item.fundCode === fundCode)
+    const changed = row.varietyKey !== candidate?.varietyKey || row.fundCode !== candidate?.fundCode
     row.fundCode = candidate?.fundCode
     row.varietyKey = candidate?.varietyKey
     // 选到已注册的那只才能提交，未注册的仍要先回去确认身份
     row.selectable = Boolean(candidate?.registered)
+    if (changed) {
+      resetManualInfo([row])
+    }
     if (!row.selectable && row.seq != null) {
       selectedSeqs.value = selectedSeqs.value.filter((seq) => seq !== row.seq)
     }
@@ -350,11 +705,74 @@ export function useBillImport() {
 
   /** 提交勾选的行，一次请求，服务端按基金分组各走一个事务，某只基金不合只跳过它自己 */
   async function onSubmit(): Promise<void> {
+    if (submitting.value || importing.value) {
+      return
+    }
+    const round = activeRound
     const picked = orders.value.filter(
       (row) => row.seq != null && selectedSeqs.value.includes(row.seq),
     )
     if (!picked.length) {
       return
+    }
+    if (hiddenSelectedCount.value > 0) {
+      if (selectedInView.value === 0) {
+        submitNote.value = `当前筛选隐藏了全部 ${selectedSeqs.value.length} 条已选记录，请先点「查看已选」核对后再提交`
+        return
+      }
+      if (
+        !window.confirm(
+          `有 ${hiddenSelectedCount.value} 条已选记录不在当前筛选结果中；本次仍会一并提交共 ${selectedSeqs.value.length} 条，确认继续？`,
+        )
+      ) {
+        submitNote.value = `已取消提交；当前筛选隐藏了 ${hiddenSelectedCount.value} 条已选记录，请先核对`
+        return
+      }
+    }
+    const replaceEnabled = replaceManual.value
+    const candidates = manualReplaceOptions.value
+    const bindings = replaceEnabled
+      ? replaceChangeMatches.value.filter((binding) => {
+          const option = candidates.find((item) => item.id === binding.changeId)
+          return (
+            !!option &&
+            option.revision === binding.revision &&
+            option.options.some(
+              (item) => item.selected && sameTradeNos(item.tradeNos, binding.tradeNos),
+            )
+          )
+        })
+      : []
+    if (replaceEnabled && candidates.length > 0 && bindings.length === 0) {
+      if (
+        !window.confirm(
+          `本账单涉及 ${candidates.length} 条手工流水候选，你尚未明确选择对应账单。继续后服务端会安全拒绝相关基金组，保留手工流水；仍要提交其他行？`,
+        )
+      ) {
+        submitNote.value =
+          '已取消提交；请先明确选择要替换的手工流水与对应账单，或不勾选「以账单为准」'
+        return
+      }
+    }
+    if (bindings.length > 0) {
+      if (
+        !window.confirm(
+          `本次仅替换明确勾选的 ${bindings.length} 条手工流水；其余候选保留，未确认对应关系的基金组会被服务端暂停。确认继续导入？`,
+        )
+      ) {
+        submitNote.value = '已取消提交，替换选择仍保留供核对'
+        return
+      }
+    }
+    if (!replaceEnabled && candidates.length > 0) {
+      if (
+        !window.confirm(
+          '已关闭「以账单为准」：原手工流水与所选账单会同时保留，可能重复入账。确认继续导入？',
+        )
+      ) {
+        submitNote.value = '已取消提交；如需避免重复入账，请恢复「以账单为准」并选择对应账单'
+        return
+      }
     }
     submitting.value = true
     submitNote.value = ''
@@ -368,42 +786,104 @@ export function useBillImport() {
       return
     }
     try {
-      const result = await importBatch({
+      const body: API.HoldingImportRequest & {
+        replaceChangeMatches?: ReplaceChangeMatch[]
+      } = {
         rows: picked.map(toImportRow),
-        replaceManual: replaceManual.value,
-      })
-      const vo = result.data
-      // 只有写入成功的行才从待确认里移走；被跳过的基金原样留着等处理
-      const failedSeqs = new Set(
-        (vo?.rows ?? []).filter((item) => item.success === false).map((item) => item.seq ?? -1),
-      )
-      const resolvedSeqs = new Set(
-        picked.map((row) => row.seq ?? -1).filter((seq) => !failedSeqs.has(seq)),
-      )
-      if (!resolvedSeqs.size) {
-        const firstBad = (vo?.rows ?? []).find((item) => item.success === false)
-        submitNote.value = vo?.note
-          ? `${vo.note}${firstBad?.message ? `；首个原因：${firstBad.message}` : ''}`
-          : importFailHint('全部行都未写入')
+        replaceManual: replaceEnabled,
+      }
+      if (bindings.length) {
+        body.replaceChangeMatches = bindings.map((binding) => ({
+          changeId: binding.changeId,
+          revision: binding.revision,
+          tradeNos: [...binding.tradeNos],
+        }))
+      }
+      const result = await importBatch(body)
+      if (round !== activeRound) {
         return
       }
-      orders.value = orders.value.filter((row) => row.seq == null || !resolvedSeqs.has(row.seq))
-      selectedSeqs.value = selectedSeqs.value.filter((seq) => !resolvedSeqs.has(seq))
-      ElMessage.success(`已导入 ${vo?.importedCount ?? resolvedSeqs.size} 条`)
-      if (failedSeqs.size) {
-        const skipped = [
-          ...new Set(
-            (vo?.rows ?? [])
-              .filter((item) => item.success === false)
-              .map((item) => item.varietyName ?? '某只基金'),
-          ),
-        ]
-        submitNote.value = `以下基金因数据不合被跳过，其余已写入：${skipped.join('、')}`
+      const vo = result.data
+      if (bindings.length) {
+        replaceChangeMatches.value = []
+      }
+      const checked = reconcileImportResult(picked, vo)
+      const confirmed = new Set(checked.confirmedSeqs)
+      const unknown = new Map(checked.unknown.map((item) => [item.seq, item.message]))
+      const failed = new Map(checked.failed.map((item) => [item.seq, item.message]))
+      if (confirmed.size) {
+        orders.value = orders.value.filter((row) => row.seq == null || !confirmed.has(row.seq))
+      }
+      selectedSeqs.value = selectedSeqs.value.filter(
+        (seq) => !confirmed.has(seq) && !unknown.has(seq),
+      )
+      checked.failed.forEach((item) => {
+        const row = orders.value.find((entry) => entry.seq === item.seq)
+        if (row) {
+          row.status = '导入失败'
+          row.reason = item.message
+          row.selectable = true
+        }
+      })
+      checked.unknown.forEach((item) => {
+        const row = orders.value.find((entry) => entry.seq === item.seq)
+        if (row) {
+          row.status = '结果未知'
+          row.reason = `${item.message}；已取消默认重试，请先核对持仓流水或重新预览`
+          row.selectable = false
+        }
+      })
+      const notes: string[] = []
+      if (confirmed.size) {
+        ElMessage.success(`已确认导入 ${confirmed.size} 条`)
+      }
+      if (checked.anomalies.length) {
+        notes.push(`回执明细异常：${checked.anomalies.join('；')}`)
+      }
+      if (checked.failed.length) {
+        notes.push(`明确失败 ${checked.failed.length} 条，已保留原因，可修正后重试`)
+      }
+      if (checked.unknown.length) {
+        notes.push(
+          `结果未知 ${checked.unknown.length} 条，已保留并取消默认重试，请先核对流水或重新预览`,
+        )
+      }
+      if (!confirmed.size && vo?.note) {
+        notes.push(vo.note)
+      }
+      if (
+        !confirmed.size &&
+        !checked.failed.length &&
+        !checked.unknown.length &&
+        !checked.anomalies.length
+      ) {
+        notes.push('没有收到可确认的成功明细，请核对回执')
+      }
+      submitNote.value = notes.join('；')
+      if (failed.size && confirmed.size === 0 && !unknown.size) {
+        const firstFailure = checked.failed[0]?.message
+        if (firstFailure) {
+          submitNote.value += `；首个原因：${firstFailure}`
+        }
       }
     } catch (error) {
-      submitNote.value = importFailHint(messageOf(error))
+      if (round === activeRound) {
+        replaceChangeMatches.value = []
+        const submitted = new Set(picked.map((row) => row.seq))
+        selectedSeqs.value = selectedSeqs.value.filter((seq) => !submitted.has(seq))
+        for (const row of orders.value) {
+          if (submitted.has(row.seq)) {
+            row.selectable = false
+            row.status = '结果未知'
+            row.reason = '未收到导入结果，请先核对流水或重新预览'
+          }
+        }
+        submitNote.value = `未能确认本次提交结果，已取消默认重试。请先核对流水或重新预览（${messageOf(error)}）`
+      }
     } finally {
-      submitting.value = false
+      if (round === activeRound) {
+        submitting.value = false
+      }
     }
   }
 
@@ -416,6 +896,7 @@ export function useBillImport() {
     item.fundCode = code
     item.varietyName = candidate?.fundName ?? item.varietyName
     // 同步到每一行，否则确认时按旧代码去注册，等于白选
+    const affected: API.AlipayImportRow[] = []
     for (const row of orders.value) {
       if (!row.needsIdentity || row.status === '已导入') {
         continue
@@ -433,7 +914,9 @@ export function useBillImport() {
       row.reason = candidate?.registered
         ? `已选定代码 ${code}，点「确认身份」后可导入`
         : `已选定代码 ${code}，点「确认身份」注册后即可导入`
+      affected.push(row)
     }
+    resetManualInfo(affected)
   }
 
   /** 确认整只基金的身份，一次把该基金下所有待确认的行都放开 */
@@ -443,6 +926,7 @@ export function useBillImport() {
 
   /** 手填代码后只做查询，把查到的名称与代码回填出来让人核对 */
   async function resolvePendingIdentity(item: PendingIdentity): Promise<void> {
+    const round = activeRound
     const code = codeEntry.value.trim()
     if (!/^\d{6}$/.test(code)) {
       codeHint.value = '代码必须是 6 位数字'
@@ -452,6 +936,9 @@ export function useBillImport() {
     codeHint.value = ''
     try {
       const result = await resolveFundCode({ fundCode: code, fundName: item.billName })
+      if (round !== activeRound) {
+        return
+      }
       const vo = result.data
       if (!vo?.found) {
         // 查不到就先跳过这一个，不猜；把查询结果清空，避免误确认旧值
@@ -470,16 +957,21 @@ export function useBillImport() {
       codeEntrySeq.value = null
       ElMessage.success(`已查到 ${vo.fundName ?? code}，请核对后确认`)
     } catch (error) {
-      codeHint.value = `查询失败：${messageOf(error)}`
+      if (round === activeRound) {
+        codeHint.value = `查询失败：${messageOf(error)}`
+      }
     } finally {
-      const next = new Set(resolving.value)
-      next.delete(item.key)
-      resolving.value = next
+      if (round === activeRound) {
+        const next = new Set(resolving.value)
+        next.delete(item.key)
+        resolving.value = next
+      }
     }
   }
 
   /** 注册某只基金并把该基金下所有待确认的行一次性转为可导入 */
   async function confirmOne(item: PendingIdentity, code?: string): Promise<void> {
+    const round = activeRound
     if (!code) {
       codeHint.value = '这只基金还没有代码，请先手填代码'
       return
@@ -488,9 +980,13 @@ export function useBillImport() {
     codeHint.value = ''
     try {
       const result = await confirmCandidate({ code })
+      if (round !== activeRound) {
+        return
+      }
       const variety = result.data
       const varietyKey = variety?.varietyKey
       let opened = 0
+      const affected: API.AlipayImportRow[] = []
       for (const row of orders.value) {
         if (!row.needsIdentity || row.status === '已导入') {
           continue
@@ -509,17 +1005,23 @@ export function useBillImport() {
         row.status = '可导入'
         row.reason = `已确认 ${variety?.varietyName ?? code}，可以导入`
         row.selectable = true
+        affected.push(row)
         opened++
       }
+      resetManualInfo(affected)
       ElMessage.success(`已确认 ${variety?.varietyName ?? code}，放开 ${opened} 笔`)
       // 已确认完毕，清掉「已查到」那一屏，该基金已从身份栏消失
       item.resolvedHint = undefined
     } catch (error) {
-      codeHint.value = `确认身份失败：${messageOf(error)}`
+      if (round === activeRound) {
+        codeHint.value = `确认身份失败：${messageOf(error)}`
+      }
     } finally {
-      const next = new Set(registering.value)
-      next.delete(item.key)
-      registering.value = next
+      if (round === activeRound) {
+        const next = new Set(registering.value)
+        next.delete(item.key)
+        registering.value = next
+      }
     }
   }
 
@@ -548,6 +1050,7 @@ export function useBillImport() {
 
   /** 对完全没匹配上的行按手填代码反查，只回填名称供核对，不放开 */
   async function resolveCode(row: API.AlipayImportRow): Promise<void> {
+    const round = activeRound
     const code = codeEntry.value.trim()
     if (!/^\d{6}$/.test(code)) {
       codeHint.value = '代码必须是 6 位数字'
@@ -558,6 +1061,9 @@ export function useBillImport() {
     codeHint.value = ''
     try {
       const result = await resolveFundCode({ fundCode: code, fundName: row.fundName })
+      if (round !== activeRound) {
+        return
+      }
       const vo = result.data
       if (!vo?.found) {
         // 查不到就先跳过这一笔，留给人工审核，不瞎猜
@@ -575,15 +1081,20 @@ export function useBillImport() {
       row.status = '待确认'
       row.selectable = false
       row.reason = `已查到 ${vo.fundName ?? code}，确认无误请点「确认身份」`
+      resetManualInfo([row])
       codeHint.value = ''
       cancelCodeEntry()
       ElMessage.success(`已查到 ${vo.fundName ?? code}，请核对后确认`)
     } catch (error) {
-      codeHint.value = `查询失败：${messageOf(error)}`
+      if (round === activeRound) {
+        codeHint.value = `查询失败：${messageOf(error)}`
+      }
     } finally {
-      const next = new Set(resolving.value)
-      next.delete(key)
-      resolving.value = next
+      if (round === activeRound) {
+        const next = new Set(resolving.value)
+        next.delete(key)
+        resolving.value = next
+      }
     }
   }
 
@@ -617,10 +1128,18 @@ export function useBillImport() {
     filteredOrders,
     selectableInView,
     selectedInView,
+    hiddenSelectedCount,
+    manualReplaceOptions,
+    replaceChangeMatches,
+    toggleManualMatch,
+    isManualMatchSelected,
+    manualOptionRole,
+    manualRoleOf,
     allSelected,
     partlySelected,
     onPickBill,
     clearFilter,
+    revealSelected,
     toggleRow,
     toggleAll,
     clearSelection,

@@ -15,7 +15,9 @@
         />
         <span>全选当前筛选（{{ selectableInView.length }} 条）</span>
       </label>
-      <AppButton size="sm" :disabled="importing" @click="emit('pick-bill')">重新选账单</AppButton>
+      <AppButton size="sm" :disabled="importing || submitting" @click="emit('pick-bill')">
+        重新选账单
+      </AppButton>
       <AppButton
         v-if="selectedSeqs.length"
         size="sm"
