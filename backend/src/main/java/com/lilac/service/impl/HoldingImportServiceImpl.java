@@ -1,10 +1,15 @@
 package com.lilac.service.impl;
 
 import com.lilac.domain.dto.holding.HoldingBuyRequest;
+import com.lilac.domain.dto.holding.HoldingImportMatch;
 import com.lilac.domain.dto.holding.HoldingImportRequest;
 import com.lilac.domain.dto.holding.HoldingImportRow;
 import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.entity.HoldingChange;
+import com.lilac.domain.ledger.HoldingChangeClassifier;
+import com.lilac.domain.ledger.HoldingLedgerReplayer;
+import com.lilac.mapper.HoldingChangeMapper;
 import com.lilac.domain.vo.HoldingImportResultVO;
 import com.lilac.engine.EstimateCacheInvalidator;
 import com.lilac.enums.HttpsCodeEnum;
@@ -16,6 +21,7 @@ import com.lilac.service.HoldingImportService;
 import com.lilac.service.HoldingService;
 import com.lilac.service.support.HoldingImportGrouper;
 import com.lilac.service.support.HoldingImportManualPurger;
+import com.lilac.service.support.HoldingImportReplacementPlanner;
 import com.lilac.utils.ThrowUtils;
 import com.mybatisflex.core.query.QueryWrapper;
 import jakarta.annotation.Resource;
@@ -33,6 +39,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Objects;
+import java.util.HashSet;
 
 /**
  * 账单批量导入实现，按基金分组各走一个事务，某只基金的数据不合只跳过它自己
@@ -65,6 +73,18 @@ public class HoldingImportServiceImpl implements HoldingImportService {
     @Resource
     private HoldingImportManualPurger manualPurger;
 
+    @Resource
+    private HoldingImportReplacementPlanner replacementPlanner;
+
+    @Resource
+    private HoldingLedgerReplayer ledgerReplayer;
+
+    @Resource
+    private HoldingChangeMapper holdingChangeMapper;
+
+    @Resource
+    private HoldingChangeClassifier changeClassifier;
+
     /**
      * 整批导入：先按基金分组，每组一个事务，失败只跳过该组，其余照常写入
      *
@@ -75,28 +95,70 @@ public class HoldingImportServiceImpl implements HoldingImportService {
     public HoldingImportResultVO importBatch(HoldingImportRequest request) {
         ThrowUtils.throwIf(request == null || request.getRows() == null || request.getRows().isEmpty(),
                 HttpsCodeEnum.PARAMS_ERROR, "没有可导入的行");
+        Set<String> requestTradeNos = new HashSet<>();
+        for (HoldingImportRow row : request.getRows()) {
+            ThrowUtils.throwIf(row == null, HttpsCodeEnum.PARAMS_ERROR, "账单行不能为空");
+            String tradeNo = row.getTradeNo();
+            if (tradeNo != null && !tradeNo.isBlank()) {
+                ThrowUtils.throwIf(!requestTradeNos.add(tradeNo.strip()), HttpsCodeEnum.PARAMS_ERROR, "本次账单交易号重复");
+            }
+        }
         // 先把这批涉及但没有净值的基金补拉一遍，再进事务
         preloadNetWorth(request.getRows());
         List<HoldingImportRow> rows = importGrouper.sortForReplay(request.getRows());
+        boolean replaceManual = Boolean.TRUE.equals(request.getReplaceManual());
+        List<Long> legacyIds = request.getReplaceChangeIds() == null ? List.of() : request.getReplaceChangeIds();
+        List<HoldingImportMatch> matches = request.getReplaceChangeMatches() == null
+                ? List.of() : request.getReplaceChangeMatches();
+        ThrowUtils.throwIf(!replaceManual && (!legacyIds.isEmpty() || !matches.isEmpty()),
+                HttpsCodeEnum.PARAMS_ERROR, "关闭以账单为准时不能提交手工流水替换选择");
+        Map<String, Set<Long>> replacementIds = replaceManual
+                ? manualPurger.allocate(rows, legacyIds) : Map.of();
+        Map<String, List<HoldingImportMatch>> explicitMatches = replaceManual
+                ? manualPurger.allocateMatches(rows, matches) : Map.of();
+        if (replaceManual && !legacyIds.isEmpty() && !matches.isEmpty()
+                && !new HashSet<>(legacyIds).equals(matches.stream()
+                .map(item -> Long.valueOf(item.getChangeId().strip())).collect(java.util.stream.Collectors.toSet()))) {
+            throw new BusinessException(HttpsCodeEnum.PARAMS_ERROR, "两套替换选择不一致，请重新预览");
+        }
         Map<String, String> nameByKey = varietyNames(rows);
         // 行对象本身带 equals，按引用记账才能区分内容相同的两行
         Map<HoldingImportRow, String> failureByRow = new IdentityHashMap<>();
         Set<HoldingImportRow> written = Collections.newSetFromMap(new IdentityHashMap<HoldingImportRow, Boolean>());
+        IdentityHashMap<HoldingImportRow, HoldingImportReplacementPlanner.AppliedEntry> appliedByRow =
+                new IdentityHashMap<>();
         List<String> skippedFunds = new ArrayList<>();
         int imported = 0;
         for (List<HoldingImportRow> unit : importGrouper.groupByFund(rows)) {
             String label = importGrouper.labelOf(unit, nameByKey);
             String failure;
             try {
-                failure = transactionTemplate.execute(status -> {
-                    // 账单写入或清理重叠手工记录都会改变预估范围
-                    estimateCacheInvalidator.invalidateAfterCommit();
-                    // 以账单为准时先清掉该基金的手工记录，否则聚合笔与明细笔会重复计入
-                    if (Boolean.TRUE.equals(request.getReplaceManual())) {
-                        manualPurger.purge(unit);
-                    }
-                    return applyUnit(unit);
-                });
+                Map<HoldingImportRow, HoldingImportReplacementPlanner.AppliedEntry> applied =
+                        transactionTemplate.execute(status -> {
+                            List<String> keys = unit.stream().map(HoldingImportRow::getVarietyKey)
+                                    .filter(Objects::nonNull).map(String::strip).distinct().toList();
+                            ledgerReplayer.lockForMutation(keys);
+                            assertTradeNosNotImported(unit);
+                            estimateCacheInvalidator.invalidateAfterCommit();
+                            Map<HoldingImportRow, HoldingImportReplacementPlanner.AppliedEntry> groupApplied =
+                                    new IdentityHashMap<>();
+                            if (replaceManual) {
+                                HoldingImportManualPurger.ReplacementPlan plan = manualPurger.plan(unit,
+                                        replacementIds, request.getReplaceChangeRevisions(), explicitMatches);
+                                if (plan.isEmpty()) {
+                                    applyUnit(unit);
+                                } else {
+                                    groupApplied.putAll(applyWithPlan(unit, plan));
+                                }
+                            } else {
+                                applyUnit(unit);
+                            }
+                            return groupApplied;
+                        });
+                failure = null;
+                if (applied != null) {
+                    applied.forEach(appliedByRow::put);
+                }
             } catch (RuntimeException e) {
                 // 这一组的写入已整体回滚，只跳过它自己，其他基金继续
                 log.warn("账单导入第 {} 只基金回滚：{}", label, e.getMessage(), e);
@@ -114,7 +176,7 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         }
         List<HoldingImportResultVO.Row> results = new ArrayList<>();
         for (HoldingImportRow row : rows) {
-            results.add(written.contains(row) ? successRow(row, nameByKey)
+            results.add(written.contains(row) ? successRow(row, nameByKey, appliedByRow.get(row))
                     : failureRow(row, nameByKey, failureByRow.getOrDefault(row, "本组未写入")));
         }
         HoldingImportResultVO vo = new HoldingImportResultVO();
@@ -124,6 +186,31 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         vo.setNote(noteOf(imported, skippedFunds));
         log.info("账单批量导入完成，写入 {} 行，跳过基金 {}", imported, skippedFunds);
         return vo;
+    }
+
+    /**
+     * 拒绝组内重复交易号及已成功入账的交易号，校验通过后才允许替换
+     */
+    private void assertTradeNosNotImported(List<HoldingImportRow> unit) {
+        List<String> tradeNos = unit.stream().map(HoldingImportRow::getTradeNo)
+                .filter(Objects::nonNull).map(String::strip).filter(no -> !no.isEmpty()).toList();
+        if (tradeNos.isEmpty()) {
+            return;
+        }
+        List<HoldingChange> seen = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .in(HoldingChange::getTradeNo, tradeNos).forUpdate());
+        if (seen.isEmpty()) {
+            return;
+        }
+        List<String> varietyKeys = seen.stream().map(HoldingChange::getVarietyKey).distinct().toList();
+        List<HoldingChange> existing = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .in(HoldingChange::getVarietyKey, varietyKeys));
+        boolean alreadyImported = changeClassifier.resolve(existing).stream()
+                .filter(HoldingChangeClassifier.ResolvedChange::isEffectiveTrade)
+                .map(item -> item.change().getTradeNo()).filter(Objects::nonNull)
+                .map(String::strip).anyMatch(tradeNos::contains);
+        ThrowUtils.throwIf(alreadyImported, HttpsCodeEnum.PARAMS_ERROR,
+                "本组含已经入账的交易号，请重新预览以排除已导入行");
     }
 
     /**
@@ -142,6 +229,43 @@ public class HoldingImportServiceImpl implements HoldingImportService {
         }
         return "已导入 " + imported + " 条；以下基金因数据不合被跳过（其余基金已正常写入）："
                 + String.join("、", skippedFunds);
+    }
+
+    /**
+     * 按校验过的替换计划写入：有替换的品种整体走最终流水回放，其余品种仍走普通入账
+     *
+     * @param unit 同一只基金（或一对转换基金）的全部行
+     * @param plan 本组的替换计划
+     * @return 走替换回放品种的逐行回执
+     */
+    private Map<HoldingImportRow, HoldingImportReplacementPlanner.AppliedEntry> applyWithPlan(
+            List<HoldingImportRow> unit, HoldingImportManualPurger.ReplacementPlan plan) {
+        Map<String, List<HoldingImportRow>> byKey = new LinkedHashMap<>();
+        for (HoldingImportRow row : unit) {
+            if (row.getVarietyKey() != null) {
+                byKey.computeIfAbsent(row.getVarietyKey(), key -> new ArrayList<>()).add(row);
+            }
+        }
+        Map<HoldingImportRow, HoldingImportReplacementPlanner.AppliedEntry> applied = new IdentityHashMap<>();
+        for (Map.Entry<String, List<HoldingImportManualPurger.Replacement>> entry : plan.byVariety().entrySet()) {
+            if (entry.getValue().isEmpty()) {
+                continue;
+            }
+            String key = entry.getKey();
+            HoldingImportReplacementPlanner.VarietyPlan varietyPlan = replacementPlanner.prepare(key,
+                    byKey.getOrDefault(key, List.of()), entry.getValue());
+            HoldingImportReplacementPlanner.Applied result = replacementPlanner.apply(varietyPlan);
+            for (HoldingImportReplacementPlanner.AppliedEntry item : result.entries()) {
+                applied.put(item.row(), item);
+            }
+        }
+        for (HoldingImportRow row : unit) {
+            if (row.getVarietyKey() != null && plan.byVariety().containsKey(row.getVarietyKey())) {
+                continue;
+            }
+            apply(row);
+        }
+        return applied;
     }
 
     /**
@@ -200,19 +324,29 @@ public class HoldingImportServiceImpl implements HoldingImportService {
     }
 
     /**
-     * 造一行成功结果
+     * 造一行成功结果，替换回放的行带实际入账值与新流水主键
      *
      * @param row       导入行
      * @param nameByKey 品种主键到名称
+     * @param applied   替换回放后的入账信息，普通入账为 null
      * @return 结果行
      */
-    private HoldingImportResultVO.Row successRow(HoldingImportRow row, Map<String, String> nameByKey) {
+    private HoldingImportResultVO.Row successRow(HoldingImportRow row, Map<String, String> nameByKey,
+                                                 HoldingImportReplacementPlanner.AppliedEntry applied) {
         HoldingImportResultVO.Row item = new HoldingImportResultVO.Row();
         item.setSeq(row.getSeq());
         item.setVarietyName(nameByKey.get(row.getVarietyKey()));
         item.setSuccess(Boolean.TRUE);
-        item.setShares(row.getShares());
-        item.setUnitPrice(row.getUnitPrice());
+        if (applied == null) {
+            item.setShares(row.getShares());
+            item.setUnitPrice(row.getUnitPrice());
+            return item;
+        }
+        item.setShares(applied.shares());
+        item.setUnitPrice(applied.unitPrice());
+        item.setChangeId(applied.changeId() == null ? null : applied.changeId().toString());
+        item.setHoldingId(applied.holdingId() == null ? null : applied.holdingId().toString());
+        item.setReplacedChangeIds(applied.replacedChangeIds().stream().map(String::valueOf).toList());
         return item;
     }
 

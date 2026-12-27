@@ -5,6 +5,7 @@ import com.lilac.adapter.alipay.AlipayBillRow;
 import com.lilac.adapter.alipay.AlipayFundClassifier;
 import com.lilac.adapter.alipay.AlipayFundOrder;
 import com.lilac.adapter.alipay.AlipayImportRow;
+import com.lilac.domain.dto.holding.HoldingImportRow;
 import com.lilac.adapter.alipay.FundNameMatcher;
 import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.domain.entity.FundCatalog;
@@ -20,6 +21,7 @@ import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.AlipayImportService;
 import com.lilac.service.FundCatalogService;
 import com.lilac.service.FundNetWorthService;
+import com.lilac.service.support.HoldingImportManualPurger;
 import com.mybatisflex.core.query.QueryWrapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -93,6 +95,9 @@ public class AlipayImportServiceImpl implements AlipayImportService {
     @Resource
     private FundNetWorthService fundNetWorthService;
 
+    @Resource
+    private HoldingImportManualPurger manualPurger;
+
     /**
      * 解析账单并生成待确认清单，重复的交易号与退款行在这里被消掉
      *
@@ -136,38 +141,86 @@ public class AlipayImportServiceImpl implements AlipayImportService {
      * @param rows 待确认行
      */
     private void markManualRecords(List<AlipayImportRow> rows) {
-        Map<String, BigDecimal> manual = new LinkedHashMap<>();
-        for (HoldingChange change : holdingChangeMapper.selectListByQuery(QueryWrapper.create())) {
-            if (change.getVarietyKey() == null || change.getTradeNo() != null
-                    && !change.getTradeNo().isBlank()) {
-                continue;
-            }
-            if (!changeClassifier.classify(change).isTrade()) {
-                continue;
-            }
-            if (change.getShares() == null || change.getUnitPrice() == null) {
-                continue;
-            }
-            manual.merge(change.getVarietyKey(),
-                    change.getShares().multiply(change.getUnitPrice()), BigDecimal::add);
-        }
-        if (manual.isEmpty()) {
-            return;
-        }
+        Map<String, List<HoldingImportRow>> byKey = new LinkedHashMap<>();
+        Map<HoldingImportRow, AlipayImportRow> originals = new java.util.IdentityHashMap<>();
         for (AlipayImportRow row : rows) {
-            BigDecimal amount = row.getVarietyKey() == null ? null : manual.get(row.getVarietyKey());
-            if (amount == null) {
+            if (row.getVarietyKey() == null || !Boolean.TRUE.equals(row.getSelectable())) {
                 continue;
             }
-            row.setHasManualRecord(Boolean.TRUE);
-            row.setManualAmount(amount.setScale(2, RoundingMode.HALF_UP));
-            // 已有风险提示时接在后面，两条都要看到
-            String hint = "该基金库里已有手工录入的 " + plain(row.getManualAmount())
-                    + " 元（无交易号），直接导入会把同一笔钱记两遍；"
-                    + "导入时请勾选「以账单为准」或先删掉手工记录";
-            row.setLedgerWarning(row.getLedgerWarning() == null ? hint
-                    : row.getLedgerWarning() + "；" + hint);
+            HoldingImportRow requestRow = cn.hutool.core.bean.BeanUtil.copyProperties(row, HoldingImportRow.class);
+            requestRow.setTradeDate(row.getTransferOutDate() == null ? row.getConfirmDate() : row.getTransferOutDate());
+            byKey.computeIfAbsent(row.getVarietyKey(), ignored -> new ArrayList<>()).add(requestRow);
+            originals.put(requestRow, row);
         }
+        byKey.forEach((key, unit) -> manualPurger.matches(key, unit).forEach(match -> {
+            AlipayImportRow.ManualReplaceCandidate candidate = manualCandidateOf(match);
+            Set<HoldingImportRow> touched = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            match.candidateSets().forEach(set -> touched.addAll(set.rows()));
+            for (HoldingImportRow requestRow : touched) {
+                AlipayImportRow row = originals.get(requestRow);
+                if (row == null) {
+                    continue;
+                }
+                if (row.getManualReplaceCandidates() == null) {
+                    row.setManualReplaceCandidates(new ArrayList<>());
+                }
+                if (row.getManualReplaceCandidates().stream()
+                        .noneMatch(item -> candidate.getId().equals(item.getId()))) {
+                    row.getManualReplaceCandidates().add(candidate);
+                }
+                row.setHasManualRecord(Boolean.TRUE);
+                row.setManualAmount(row.getManualReplaceCandidates().stream()
+                        .map(AlipayImportRow.ManualReplaceCandidate::getAmount)
+                        .filter(java.util.Objects::nonNull)
+                        .reduce(BigDecimal.ZERO, BigDecimal::add));
+                if (Boolean.TRUE.equals(match.ambiguous()) && match.reason() != null) {
+                    row.setManualMatchReason(mergeReason(row.getManualMatchReason(), match.reason()));
+                }
+            }
+        }));
+    }
+
+    /**
+     * 合并同一行上的歧义说明，重复原因只保留一次
+     *
+     * @param existing 已有说明
+     * @param reason   新增说明
+     * @return 合并后的说明
+     */
+    private String mergeReason(String existing, String reason) {
+        if (existing == null || existing.isBlank()) {
+            return reason;
+        }
+        return existing.contains(reason) ? existing : existing + "；" + reason;
+    }
+
+    /**
+     * 把一条手工候选转成预览明细，列出全部候选交易号与可整体确认的方案
+     *
+     * @param match 匹配结果
+     * @return 候选明细
+     */
+    private AlipayImportRow.ManualReplaceCandidate manualCandidateOf(
+            HoldingImportManualPurger.ManualMatch match) {
+        HoldingChange change = match.change();
+        AlipayImportRow.ManualReplaceCandidate candidate = new AlipayImportRow.ManualReplaceCandidate();
+        candidate.setId(change.getId().toString());
+        candidate.setRevision(manualPurger.revisionOf(change));
+        candidate.setChangeType(change.getChangeType() == null ? null : change.getChangeType().name());
+        candidate.setOpenDate(change.getOpenDate());
+        candidate.setAmount(change.getShares() == null || change.getUnitPrice() == null ? null
+                : change.getShares().multiply(change.getUnitPrice()).setScale(2, RoundingMode.HALF_UP));
+        candidate.setImpact("替换时移除原手工份额 " + plain(change.getShares()) + " 份并按账单重新记账");
+        candidate.setTradeNos(match.candidateSets().stream().flatMap(set -> set.tradeNos().stream())
+                .distinct().toList());
+        candidate.setCandidateSets(match.candidateSets().stream().map(set -> {
+            AlipayImportRow.ManualCandidateSet item = new AlipayImportRow.ManualCandidateSet();
+            item.setTradeNos(new ArrayList<>(set.tradeNos()));
+            return item;
+        }).toList());
+        candidate.setAmbiguous(match.ambiguous());
+        candidate.setReason(match.reason());
+        return candidate;
     }
 
     /**
@@ -576,8 +629,15 @@ public class AlipayImportServiceImpl implements AlipayImportService {
      */
     private Set<String> importedTradeNos() {
         Set<String> set = new HashSet<>();
-        for (HoldingChange change : holdingChangeMapper.selectListByQuery(QueryWrapper.create()
-                .isNotNull(HoldingChange::getTradeNo))) {
+        List<HoldingChange> all = holdingChangeMapper.selectListByQuery(QueryWrapper.create());
+        if (all.isEmpty()) {
+            return set;
+        }
+        for (HoldingChangeClassifier.ResolvedChange item : changeClassifier.resolve(all)) {
+            HoldingChange change = item.change();
+            if (!item.isEffectiveTrade()) {
+                continue;
+            }
             if (change.getTradeNo() != null && !change.getTradeNo().isBlank()) {
                 set.add(change.getTradeNo());
             }

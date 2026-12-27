@@ -102,7 +102,7 @@ public class HoldingController {
     }
 
     /**
-     * 账单批量导入，整批在一个事务内按成交日回放，任一行失败整批回滚
+     * 账单按独立基金或关联转换分组入账，每组按成交日回放并单独回滚
      */
     @PostMapping("/import")
     public Result<HoldingImportResultVO> importBatch(@RequestBody HoldingImportRequest request) {
