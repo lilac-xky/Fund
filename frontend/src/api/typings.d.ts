@@ -66,6 +66,10 @@ declare namespace API {
     hasManualRecord?: boolean
     /** 该基金库里已有手工记录时的手工金额合计，元 */
     manualAmount?: number
+    /** 可明确选择替换的手工流水候选，旧请求不能据此自动删除 */
+    manualReplaceCandidates?: ManualReplaceCandidate[]
+    /** 手工流水对应关系存在歧义时的说明，需使用者明确选择 */
+    manualMatchReason?: string
   }
 
   type AuthStatusVO = {
@@ -384,6 +388,10 @@ declare namespace API {
     holdingDisclosureDate?: string
     /** 预估来源，SNAPSHOT 或 RECOMPUTED */
     estimateSource?: string
+    /** 校准使用的正式批次主键 */
+    batchId?: number
+    /** 校准使用的预估留存主键 */
+    snapshotId?: number
     /** 本条的说明文字，每条一句 */
     remarks?: string[]
   }
@@ -395,6 +403,8 @@ declare namespace API {
     varietyKeys?: string[]
     /** 是否在预估留存缺失时用当日行情重算，默认 false 只报缺口 */
     recompute?: boolean
+    /** 只按本地留存计算预览 */
+    previewOnly?: boolean
   }
 
   type CalibrationResultVO = {
@@ -672,6 +682,33 @@ declare namespace API {
     reasons?: string[]
   }
 
+  type DuplicateCleanConfirmRequest = {
+    /** 预览标识 */
+    previewToken?: string
+    /** 明确勾选要移除的重复批次主键 */
+    removeHoldingIds?: string[]
+  }
+
+  type DuplicateCleanResultVO = {
+    /** 已删除批次主键 */
+    removedHoldingIds?: string[]
+    /** 已删除关联流水主键 */
+    removedChangeIds?: string[]
+    /** 已重算回放的品种 */
+    rebuiltVarietyKeys?: string[]
+    /** 结果说明 */
+    message?: string
+  }
+
+  type DuplicateCleanReviewVO = {
+    /** 本次预览标识，仅可确认一次且过期失效 */
+    previewToken?: string
+    /** 预览过期时间 */
+    expiresAt?: string
+    /** 重复分组 */
+    groups?: DuplicateCleanVO[]
+  }
+
   type DuplicateCleanVO = {
     /** 品种业务主键 */
     varietyKey?: string
@@ -688,9 +725,17 @@ declare namespace API {
     /** 该组合出现的次数 */
     count?: number
     /** 将保留的批次主键，取最早创建的那条 */
-    keepId?: number
+    keepId?: string
     /** 将删除的批次主键 */
     removeIds?: string
+    /** 与移除批次关联的流水主键，仅在可确认清理时提供 */
+    removeChangeIds?: string
+    /** 是否仅提示复核不可执行 */
+    reviewOnly?: boolean
+    /** 候选身份与安全判定原因 */
+    reason?: string
+    /** 预计移除的批次份额合计 */
+    expectedRemoveShares?: number
   }
 
   type EstimateBacktestRequest = {
@@ -750,6 +795,10 @@ declare namespace API {
     overallNote?: string
     /** 操作提示，如超上限已分批 */
     notice?: string
+    /** 正式批次是否盘后补算 */
+    afterClose?: boolean
+    /** 正式批次实际计算时间 */
+    computedAt?: string
   }
 
   type EstimateErrorQueryRequest = {
@@ -831,6 +880,10 @@ declare namespace API {
     outputTier?: string
     /** 预估来源，SNAPSHOT 取当日留存、RECOMPUTED 事后重算 */
     estimateSource?: string
+    /** 校准使用的正式批次主键 */
+    batchId?: number
+    /** 校准使用的预估留存主键 */
+    snapshotId?: number
     /** 创建时间 */
     createTime?: string
     /** 更新时间 */
@@ -902,6 +955,8 @@ declare namespace API {
     netWorthDate?: string
     /** 行情数据日期 */
     quoteDate?: string
+    /** 行情日期来源，债券分支用于区分实际代理行情与净值日回退 */
+    quoteDateSource?: string
     /** 行情是否来自交易时段内 */
     realtime?: boolean
     /** 代理标的完整代码 */
@@ -1405,8 +1460,20 @@ declare namespace API {
     holdingId?: number
     /** 本次变动金额，份额乘单价，供明细核对 */
     amount?: number
+    /** 来源渠道的交易号，账单导入的流水可在历史里按交易号核对 */
+    tradeNo?: string
     /** 创建时间 */
     createTime?: string
+    /** 记录用途：真实交易、审计更正、撤销说明或待复核 */
+    recordType?: 'TRADE' | 'CORRECTION' | 'REVOCATION' | 'UNKNOWN'
+    /** 来源渠道 */
+    sourceType?: 'MANUAL' | 'ALIPAY_IMPORT' | 'SYSTEM' | 'UNKNOWN'
+    /** 审计说明指向的原始留痕主键 */
+    relatedChangeId?: number
+    /** 旧记录用途无法确认，需要人工复核 */
+    needsReview?: boolean
+    /** 当前是否仍为有效交易；已撤销原交易为 false */
+    effective?: boolean
   }
 
   type HoldingConvertRequest = {
@@ -1425,9 +1492,9 @@ declare namespace API {
   }
 
   type HoldingConvertVO = {
-    /** 持仓总览的单品种聚合行 */
+    /** 转出品种的变动后剩余份额 */
     fromVariety?: HoldingVarietyVO
-    /** 持仓总览的单品种聚合行 */
+    /** 转入品种的变动后持有概况 */
     toVariety?: HoldingVarietyVO
     /** 转出只数 */
     outCount?: number
@@ -1448,6 +1515,15 @@ declare namespace API {
     amount?: number
   }
 
+  type HoldingImportMatch = {
+    /** 原手工流水主键，按字符串传输避免雪花 ID 失真 */
+    changeId?: string
+    /** 原手工流水的预览版本 */
+    revision?: string
+    /** 与原手工流水对应的账单交易号，单笔方案一项、汇总方案需完整一组 */
+    tradeNos?: string[]
+  }
+
   type HoldingImportRequest = {
     /** 待导入的行，服务端会按成交日重新排序，不依赖前端顺序 */
     rows?: HoldingImportRow[]
@@ -1455,6 +1531,12 @@ declare namespace API {
 
 <p>手工录入的是聚合笔、账单是明细笔，两者无法按交易号配对，不删只会重复计入。</p> */
     replaceManual?: boolean
+    /** 用户明确选择要替换的手工流水主键；未提供时不得猜测删除 */
+    replaceChangeIds?: string[]
+    /** 以字符串流水 ID 为键的预览版本 */
+    replaceChangeRevisions?: MapString
+    /** 原手工流水到账单交易号的显式对应关系，歧义时必须提交 */
+    replaceChangeMatches?: HoldingImportMatch[]
   }
 
   type HoldingImportResultVO = {
@@ -2014,6 +2096,34 @@ declare namespace API {
     message?: string
   }
 
+  type ManualCandidateSet = {
+    /** 同组账单的交易号 */
+    tradeNos?: string[]
+  }
+
+  type ManualReplaceCandidate = {
+    /** 手工流水主键 */
+    id?: string
+    /** 原手工流水的预览版本 */
+    revision?: string
+    /** 买入或卖出 */
+    changeType?: string
+    /** 业务日期 */
+    openDate?: string
+    /** 当时金额，元 */
+    amount?: number
+    /** 选择替换后的预计变化说明 */
+    impact?: string
+    /** 可能与该手工流水对应的全部账单交易号 */
+    tradeNos?: string[]
+    /** 可整体确认的候选方案，单笔方案只含一项交易号，汇总方案含完整明细 */
+    candidateSets?: ManualCandidateSet[]
+    /** 是否存在多个或共享候选，需要使用者明确选择 */
+    ambiguous?: boolean
+    /** 歧义或选择说明，直接展示给使用者 */
+    reason?: string
+  }
+
   type MapString = {
     key?: string
   }
@@ -2214,6 +2324,10 @@ declare namespace API {
     contentPath?: string
     /** 产出失败的说明 */
     failReason?: string
+    /** 收盘前正式预估批次主键，无正式批次时为空 */
+    formalBatchId?: string
+    /** 是否仅投递了正式预估缺口通知，正式批次尚未产出 */
+    gapNotice?: boolean
   }
 
   type previewParams = {
@@ -2280,6 +2394,10 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     directionHit?: boolean
     /** 状态说明，如未校准的原因 */
     status?: string
+    /** 校准采用的预估来源 */
+    estimateSource?: string
+    /** 校准使用的正式批次主键 */
+    batchId?: number
   }
 
   type resendParams = {
@@ -2321,7 +2439,6 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
   type ResultBondMonitorVO = {
     code?: number
     msg?: string
-    /** 单只债券基金的趋势监控结果，横盘天数与趋势指标必须给出具体数值 */
     data?: BondMonitorVO
   }
 
@@ -2346,7 +2463,6 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
   type ResultDividendAdviceVO = {
     code?: number
     msg?: string
-    /** 单只红利品种的加减仓建议，金额已取整到元并带数据日期 */
     data?: DividendAdviceVO
   }
 
@@ -2360,6 +2476,18 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     code?: number
     msg?: string
     data?: DividendPlanVO
+  }
+
+  type ResultDuplicateCleanResultVO = {
+    code?: number
+    msg?: string
+    data?: DuplicateCleanResultVO
+  }
+
+  type ResultDuplicateCleanReviewVO = {
+    code?: number
+    msg?: string
+    data?: DuplicateCleanReviewVO
   }
 
   type ResultEstimateBatchVO = {
@@ -2419,7 +2547,6 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
   type ResultGridAdviceVO = {
     code?: number
     msg?: string
-    /** 单只标的的网格到价提醒，含当前格子、穿越的网格线与建议金额 */
     data?: GridAdviceVO
   }
 
@@ -2456,21 +2583,18 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
   type ResultHoldingSummaryVO = {
     code?: number
     msg?: string
-    /** 该品种当前的持有状态，未注册时为 null */
     data?: HoldingSummaryVO
   }
 
   type ResultHoldingVO = {
     code?: number
     msg?: string
-    /** 持仓视图对象 */
     data?: HoldingVO
   }
 
   type ResultIndexDividendOverviewVO = {
     code?: number
     msg?: string
-    /** 指数股息率总览，把最新值与数据日期、是否过期一起返回 */
     data?: IndexDividendOverviewVO
   }
 
@@ -2760,9 +2884,16 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     unitPrice?: number
     /** 失败原因，成功时为空 */
     message?: string
+    /** 新入账的流水主键，字符串形式 */
+    changeId?: string
+    /** 对应的持仓批次主键，字符串形式；卖出为空 */
+    holdingId?: string
+    /** 本行替换掉的原手工流水主键 */
+    replacedChangeIds?: string[]
   }
 
   type ScreenshotCheckVO = {
+    /** 留存的截图 */
     screenshot?: ScreenshotVO
     /** 逐只核对行 */
     rows?: CheckRow[]
@@ -2811,6 +2942,12 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     failReason?: string
     /** 邮件内容留存路径 */
     contentPath?: string
+    /** 最近一次发送尝试的正文留存路径 */
+    lastAttemptContentPath?: string
+    /** 该时点是否曾至少成功投递一次 */
+    everSucceeded?: boolean
+    /** 投递尝试次数 */
+    attemptCount?: number
     /** 创建时间 */
     createTime?: string
     /** 更新时间 */
@@ -2875,6 +3012,7 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
   type SettingOverviewVO = {
     /** 参数分组，按固定顺序排列 */
     groups?: SettingGroupVO[]
+    /** 邮件通道状态，只回是否就绪与缺什么，不含任何口令 */
     mailStatus?: MailStatusVO
     /** 生效说明，告诉使用者改完何时能用上 */
     effectiveNote?: string
@@ -3043,6 +3181,8 @@ EVENING :晚间净值校准，约 20:00 至 22:00 */
     failReason?: string
     /** 邮件内容留存路径 */
     contentPath?: string
+    /** 最近一次发送尝试的正文留存路径 */
+    lastAttemptContentPath?: string
     /** 是否已过应发时刻仍未成功 */
     overdue?: boolean
     /** 一句话说明，含应发时刻与状态 */

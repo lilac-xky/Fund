@@ -293,7 +293,7 @@ async function save(): Promise<void> {
   saving.value = true
   try {
     const result = await settingSave({
-      groups: [{ group: 'ALERT', values: values as unknown as API.MapString }],
+      groups: [{ group: 'ALERT', values }],
     })
     const data = result.data ?? {}
     if (data.ok) {
