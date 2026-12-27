@@ -51,6 +51,7 @@ export interface GlobalFormExpose {
   readonly changes: SettingChange[]
   readonly effectiveNote: string
   loadOverview: () => Promise<void>
+  reloadGroup: (group: string) => Promise<void>
   loadBondWatch: () => Promise<void>
   save: () => Promise<boolean>
   discard: () => void

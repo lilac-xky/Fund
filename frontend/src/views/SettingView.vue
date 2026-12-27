@@ -289,7 +289,6 @@ async function saveAll(): Promise<void> {
       return
     }
     lastSavedAt.value = new Date().toLocaleString('zh-CN', { hour12: false })
-    await loadSettings()
   } finally {
     savingAll.value = false
   }
@@ -305,7 +304,7 @@ function discardAll(): void {
 async function resetOne(group: string): Promise<void> {
   const result = await resetApi({ group })
   if (result.data?.ok) {
-    await loadSettings()
+    await globalFormRef.value?.reloadGroup(group)
   }
 }
 

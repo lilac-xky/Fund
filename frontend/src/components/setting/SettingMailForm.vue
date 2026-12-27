@@ -215,6 +215,13 @@ async function save(): Promise<boolean> {
     return true
   }
   saving.value = true
+  const submitted: Record<string, string> = {}
+  MAIL_FIELDS.forEach((field) => {
+    const key = `MAIL.${field}`
+    submitted[key] = draft[key] ?? ''
+  })
+  const submittedPassword = newPassword.value.trim()
+  const submittedClearPassword = clearPassword.value
   try {
     const mailSaveResult = await saveMailApi(buildMailPayload())
     const mailResult = mailSaveResult.data ?? {}
@@ -223,10 +230,14 @@ async function save(): Promise<boolean> {
       Object.assign(mail, refreshedResult.data ?? {})
       MAIL_FIELDS.forEach((field) => {
         const key = `MAIL.${field}`
-        baseline[key] = draft[key] ?? ''
+        baseline[key] = submitted[key] ?? ''
       })
-      newPassword.value = ''
-      clearPassword.value = false
+      if (newPassword.value.trim() === submittedPassword) {
+        newPassword.value = ''
+      }
+      if (clearPassword.value === submittedClearPassword) {
+        clearPassword.value = false
+      }
       return true
     }
     collectErrors(mailResult.errors ?? [])

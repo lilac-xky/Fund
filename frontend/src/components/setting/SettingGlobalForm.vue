@@ -171,7 +171,7 @@ const changes = computed<SettingChange[]>(() => {
   return list
 })
 
-/** 把草稿与基线一起写入，未自定义的字段基线留空以便识别脏值 */
+/** 把草稿与基线一起写入服务端当前显示值，配置是否 customized 不参与脏值比较 */
 function seed(next: API.SettingGroupVO[]): void {
   groups.value = next
   Object.keys(draft).forEach((key) => delete draft[key])
@@ -180,7 +180,7 @@ function seed(next: API.SettingGroupVO[]): void {
     ;(group.items ?? []).forEach((item) => {
       const key = keyOf(group.group ?? '', item.key ?? '')
       draft[key] = item.value ?? ''
-      baseline[key] = item.customized ? (item.value ?? '') : ''
+      baseline[key] = item.value ?? ''
     })
   })
 }
@@ -241,23 +241,26 @@ async function save(): Promise<boolean> {
     return true
   }
   saving.value = true
+  const submitted: Record<string, string> = {}
+  payload.forEach((group) => {
+    Object.entries(group.values).forEach(([field, value]) => {
+      submitted[keyOf(group.group, field)] = value
+    })
+  })
   try {
-    // 生成层把 Map<String,String> 映射成了 { key?: string }，真实语义是键值表，此处转一次
-    const body = {
+    const body: API.SettingBatchSaveRequest = {
       groups: payload.map((item) => ({
         group: item.group,
-        values: item.values as unknown as API.MapString,
+        values: item.values,
       })),
     }
-    const saveResult = await saveApi(body as API.SettingBatchSaveRequest)
+    const saveResult = await saveApi(body)
     const result = saveResult.data ?? {}
     if (result.ok) {
-      payload.forEach((group) => {
-        Object.keys(group.values).forEach((field) => {
-          const key = keyOf(group.group, field)
-          baseline[key] = draft[key] ?? ''
-        })
+      Object.entries(submitted).forEach(([key, value]) => {
+        baseline[key] = value
       })
+      effectiveNote.value = result.effectiveNote ?? effectiveNote.value
       return true
     }
     collectErrors(result.errors ?? [])
@@ -265,6 +268,26 @@ async function save(): Promise<boolean> {
   } finally {
     saving.value = false
   }
+}
+
+/** 单组恢复默认后只刷新该组，不覆盖其他分组尚未保存的草稿 */
+async function reloadGroup(group: string): Promise<void> {
+  const overview = (await overviewApi()).data ?? {}
+  const fresh = (overview.groups ?? []).find((item) => item.group === group)
+  if (fresh) {
+    groups.value = groups.value.map((item) => (item.group === group ? fresh : item))
+    ;(fresh.items ?? []).forEach((item) => {
+      const key = keyOf(group, item.key ?? '')
+      draft[key] = item.value ?? ''
+      baseline[key] = item.value ?? ''
+    })
+  }
+  effectiveNote.value = overview.effectiveNote ?? ''
+  Object.keys(errors).forEach((key) => {
+    if (key.startsWith(`${group}.`)) {
+      delete errors[key]
+    }
+  })
 }
 
 /** 放弃修改，回到基线并清掉错误 */
@@ -305,6 +328,7 @@ defineExpose({
   changes,
   effectiveNote,
   loadOverview,
+  reloadGroup,
   loadBondWatch,
   save,
   discard,
