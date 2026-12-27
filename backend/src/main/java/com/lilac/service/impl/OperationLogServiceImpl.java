@@ -171,13 +171,15 @@ public class OperationLogServiceImpl implements OperationLogService {
             vo.setSource(SOURCE_CHANGE);
             HoldingRecordType recordType = change.getRecordType() == null
                     ? HoldingRecordType.TRADE : change.getRecordType();
-            vo.setSourceLabel(recordType == HoldingRecordType.TRADE ? "买卖" : "审计");
+            boolean revokedOriginal = recordType == HoldingRecordType.TRADE
+                    && Boolean.FALSE.equals(change.getEffective());
+            vo.setSourceLabel(recordType == HoldingRecordType.TRADE && !revokedOriginal ? "买卖" : "审计");
             vo.setTradeDate(change.getOpenDate());
             vo.setHappenedAt(change.getCreateTime() == null
                     ? change.getOpenDate().atStartOfDay() : change.getCreateTime());
-            vo.setEventType(recordType == HoldingRecordType.TRADE
+            vo.setEventType(recordType == HoldingRecordType.TRADE && !revokedOriginal
                     ? (change.getChangeType() == HoldingChangeType.BUY ? "买入" : "卖出")
-                    : recordType.getLabel());
+                    : revokedOriginal ? "已撤销原交易" : recordType.getLabel());
             vo.setVarietyKey(change.getVarietyKey());
             vo.setVarietyCode(variety == null ? null : variety.getVarietyCode());
             vo.setVarietyName(variety == null ? change.getVarietyName() : variety.getVarietyName());

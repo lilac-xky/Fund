@@ -239,7 +239,7 @@ public class VarietyServiceImpl implements VarietyService {
                 HttpsCodeEnum.PARAMS_ERROR, "品种业务主键不能为空");
         String key = varietyKey.trim();
         Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
-                .eq(Variety::getVarietyKey, key));
+                .eq(Variety::getVarietyKey, key).forUpdate());
         ThrowUtils.throwIf(variety == null, HttpsCodeEnum.NOT_FOUND_ERROR, "品种 " + key + " 不存在");
 
         int holdings = holdingMapper.deleteByQuery(QueryWrapper.create()

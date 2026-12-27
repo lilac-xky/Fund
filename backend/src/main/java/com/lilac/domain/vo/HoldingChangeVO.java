@@ -72,6 +72,11 @@ public class HoldingChangeVO implements Serializable {
     private BigDecimal amount;
 
     /**
+     * 来源渠道的交易号，账单导入的流水可在历史里按交易号核对
+     */
+    private String tradeNo;
+
+    /**
      * 创建时间
      */
     private LocalDateTime createTime;
@@ -95,6 +100,11 @@ public class HoldingChangeVO implements Serializable {
      * 旧记录用途无法确认，需要人工复核
      */
     private Boolean needsReview;
+
+    /**
+     * 当前是否仍为有效交易；已撤销原交易为 false
+     */
+    private Boolean effective;
 
     private static final long serialVersionUID = 1L;
 }

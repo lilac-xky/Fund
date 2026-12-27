@@ -1,10 +1,12 @@
 package com.lilac.domain;
 
 import com.lilac.domain.dto.holding.HoldingBuyRequest;
+import com.lilac.domain.dto.holding.HoldingBatchUpdateRequest;
 import com.lilac.domain.dto.holding.HoldingChangeQueryRequest;
 import com.lilac.domain.dto.holding.HoldingChangeRevokeRequest;
 import com.lilac.domain.dto.holding.HoldingChangeUpdateRequest;
 import com.lilac.domain.dto.holding.HoldingQueryRequest;
+import com.lilac.domain.dto.holding.HoldingSellRequest;
 import com.lilac.domain.entity.Holding;
 import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
@@ -160,6 +162,116 @@ class HoldingChangeClassificationIntegrationTest {
     }
 
     /**
+     * 撤销 1000 份后重新买入并卖出 500 份，有效统计只保留后续 500 份，历史仍可追溯
+     */
+    @Test
+    @DisplayName("撤销后的原交易不参与有效统计")
+    void revokedOriginalIsExcludedFromEffectiveTradeConsumers() {
+        HoldingBuyRequest firstBuy = buyRequest("1000");
+        holdingService.buy(firstBuy);
+        HoldingChange original = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .eq(HoldingChange::getVarietyKey, KEY)).get(0);
+        HoldingChangeRevokeRequest revoke = new HoldingChangeRevokeRequest();
+        revoke.setId(holdingId());
+        holdingService.revokeBatch(revoke);
+
+        holdingService.buy(buyRequest("500"));
+        HoldingSellRequest sell = new HoldingSellRequest();
+        sell.setVarietyKey(KEY);
+        sell.setShares(new BigDecimal("500"));
+        holdingService.sell(sell);
+
+        List<HoldingChange> all = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .eq(HoldingChange::getVarietyKey, KEY)
+                .orderBy(HoldingChange::getId, true));
+        var classifier = new com.lilac.domain.ledger.HoldingChangeClassifier();
+        // 单条分类本身仍只说明用途，必须经整组关联解析才能排除已撤销原交易
+        assertThat(classifier.classify(original).isTrade()).isTrue();
+        var classified = classifier.resolve(all);
+        assertThat(classified).anySatisfy(item -> {
+            assertThat(item.change().getId()).isEqualTo(original.getId());
+            assertThat(item.isEffectiveTrade()).isFalse();
+        });
+        assertThat(classified.stream().filter(item -> item.isEffectiveTrade()).map(item -> item.change().getId()))
+                .hasSize(2).doesNotContain(original.getId());
+
+        var replay = ledgerReplayer.replay(ledgerReplayer.events(KEY));
+        assertThat(replay.conflict()).isNull();
+        assertThat(replay.batches().stream().map(batch -> batch.remaining())
+                .reduce(BigDecimal.ZERO, BigDecimal::add)).isEqualByComparingTo(BigDecimal.ZERO);
+        var closed = holdingService.closed().stream().filter(row -> KEY.equals(row.getVarietyKey()))
+                .findFirst().orElseThrow();
+        assertThat(closed.getBuySharesTotal()).isEqualByComparingTo("500");
+        assertThat(closed.getSellSharesTotal()).isEqualByComparingTo("500");
+
+        HoldingChangeQueryRequest buyOnly = new HoldingChangeQueryRequest();
+        buyOnly.setVarietyKey(KEY);
+        buyOnly.setChangeType(HoldingChangeType.BUY);
+        assertThat(changes(buyOnly)).anySatisfy(row -> {
+            assertThat(row.getId()).isEqualTo(original.getId());
+            assertThat(row.getEffective()).isFalse();
+        });
+        HoldingChangeUpdateRequest editOriginal = new HoldingChangeUpdateRequest();
+        editOriginal.setId(original.getId());
+        editOriginal.setTradeDate(BUY_DATE.plusDays(2));
+        assertThatThrownBy(() -> holdingService.updateSellChange(editOriginal))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("已撤销");
+    }
+
+    /**
+     * 同品种存在误指真实卖出的待复核撤销时，破坏性更正/删除暂停但原卖出继续有效
+     */
+    @Test
+    @DisplayName("待复核撤销关联阻止同品种破坏性操作且不回滚已卖份额")
+    void unresolvedRevocationBlocksDestructiveEdits() {
+        HoldingBuyRequest buy = buyRequest("200");
+        holdingService.buy(buy);
+        HoldingSellRequest sell = new HoldingSellRequest();
+        sell.setVarietyKey(KEY);
+        sell.setShares(new BigDecimal("100"));
+        holdingService.sell(sell);
+        List<HoldingChange> rows = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .eq(HoldingChange::getVarietyKey, KEY));
+        HoldingChange sellChange = rows.stream()
+                .filter(row -> row.getChangeType() == HoldingChangeType.SELL).findFirst().orElseThrow();
+        HoldingChange marker = new HoldingChange();
+        marker.setVarietyKey(KEY);
+        marker.setChangeType(HoldingChangeType.BUY);
+        marker.setRecordType(HoldingRecordType.REVOCATION);
+        marker.setSourceType(HoldingSourceType.SYSTEM);
+        marker.setShares(new BigDecimal("100"));
+        marker.setUnitPrice(new BigDecimal("1.0000"));
+        marker.setOpenDate(BUY_DATE.plusDays(1));
+        marker.setRelatedChangeId(sellChange.getId());
+        marker.setNote("撤销说明误指真实卖出");
+        holdingChangeMapper.insertSelective(marker);
+
+        HoldingChangeUpdateRequest editSell = new HoldingChangeUpdateRequest();
+        editSell.setId(sellChange.getId());
+        editSell.setTradeDate(BUY_DATE.plusDays(2));
+        assertThatThrownBy(() -> holdingService.updateSellChange(editSell))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("待复核");
+        HoldingChangeRevokeRequest deleteSell = new HoldingChangeRevokeRequest();
+        deleteSell.setId(sellChange.getId());
+        assertThatThrownBy(() -> holdingService.deleteChange(deleteSell))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("待复核");
+        HoldingChangeRevokeRequest revoke = new HoldingChangeRevokeRequest();
+        revoke.setId(holdingId());
+        assertThatThrownBy(() -> holdingService.revokeBatch(revoke))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("待复核");
+        HoldingBatchUpdateRequest editBatch = new HoldingBatchUpdateRequest();
+        editBatch.setId(holdingId());
+        editBatch.setShares(new BigDecimal("200"));
+        editBatch.setCostPrice(BigDecimal.ONE);
+        assertThatThrownBy(() -> holdingService.updateBatch(editBatch))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("待复核");
+        assertThatThrownBy(() -> holdingService.buy(buyRequest("100")))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("待复核");
+        assertThat(holdingMapper.selectOneById(holdingId()).getShares()).isEqualByComparingTo("100");
+        assertThat(ledgerReplayer.events(KEY)).hasSize(2);
+    }
+
+    /**
      * 带交易号的真实买入记为支付宝导入，手工买入记为手工来源
      */
     @Test
@@ -225,14 +337,24 @@ class HoldingChangeClassificationIntegrationTest {
      * @return 原始买入留痕
      */
     private HoldingChange buyOne() {
-        HoldingBuyRequest buy = new HoldingBuyRequest();
-        buy.setVarietyKey(KEY);
-        buy.setShares(new BigDecimal("100"));
-        buy.setCostPrice(new BigDecimal("1.0000"));
-        buy.setOpenDate(BUY_DATE);
-        holdingService.buy(buy);
+        holdingService.buy(buyRequest("100"));
         return holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, KEY)).get(0);
+    }
+
+    /**
+     * 构造指定份额的测试买入请求
+     *
+     * @param shares 份额
+     * @return 买入请求
+     */
+    private HoldingBuyRequest buyRequest(String shares) {
+        HoldingBuyRequest buy = new HoldingBuyRequest();
+        buy.setVarietyKey(KEY);
+        buy.setShares(new BigDecimal(shares));
+        buy.setCostPrice(new BigDecimal("1.0000"));
+        buy.setOpenDate(BUY_DATE);
+        return buy;
     }
 
     /**
@@ -253,6 +375,16 @@ class HoldingChangeClassificationIntegrationTest {
     private List<HoldingChangeVO> changes() {
         HoldingChangeQueryRequest query = new HoldingChangeQueryRequest();
         query.setVarietyKey(KEY);
+        return changes(query);
+    }
+
+    /**
+     * 按指定条件取当前测试品种的变动历史视图
+     *
+     * @param query 查询条件
+     * @return 变动历史
+     */
+    private List<HoldingChangeVO> changes(HoldingChangeQueryRequest query) {
         return holdingService.listChanges(query);
     }
 

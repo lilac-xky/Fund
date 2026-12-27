@@ -46,6 +46,7 @@ import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -129,7 +130,7 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 新增的持仓
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public HoldingVO buy(HoldingBuyRequest request) {
         estimateCacheInvalidator.invalidateAfterCommit();
         // 红利再投补录要留下分红来源，普通买入不带备注
@@ -164,7 +165,7 @@ public class HoldingServiceImpl implements HoldingService {
                 HttpsCodeEnum.PARAMS_ERROR, "成本价必须为正数，为 0 无法计算盈亏");
 
         Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
-                .eq(Variety::getVarietyKey, varietyKey));
+                .eq(Variety::getVarietyKey, varietyKey).forUpdate());
         ThrowUtils.throwIf(variety == null, HttpsCodeEnum.PARAMS_ERROR,
                 "品种 " + varietyKey + " 尚未注册，请先通过代码消歧确认身份");
         ThrowUtils.throwIf(!Boolean.TRUE.equals(variety.getConfirmed()), HttpsCodeEnum.PARAMS_ERROR,
@@ -188,6 +189,9 @@ public class HoldingServiceImpl implements HoldingService {
         // 募集期买入的确认日会早于成立日，净值落在成立日，批次日期要跟着落到那天
         openDate = figure.openDate() == null ? openDate : figure.openDate();
         boolean backdated = ledgerReplayer.hasSellOnOrAfter(varietyKey, openDate);
+        if (backdated) {
+            ledgerReplayer.assertNoUnresolvedRevocation(varietyKey);
+        }
 
         Holding holding = new Holding();
         holding.setVarietyKey(varietyKey);
@@ -218,12 +222,14 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 变动后该品种的剩余持仓
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public List<HoldingVO> sell(HoldingSellRequest request) {
         estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null, HttpsCodeEnum.PARAMS_ERROR);
         String varietyKey = trimKey(request.getVarietyKey());
         ThrowUtils.throwIf(varietyKey == null, HttpsCodeEnum.PARAMS_ERROR, "品种业务主键不能为空");
+        ledgerReplayer.lockForMutation(List.of(varietyKey));
+        ledgerReplayer.assertNoUnresolvedRevocation(varietyKey);
         // 支付宝订单只有金额，缺份额时按卖出日与附近的净值反解出份额与成交净值
         BigDecimal sellShares = tradeCalculator.resolveSellShares(request, varietyKey);
         ThrowUtils.throwIf(sellShares == null || sellShares.signum() <= 0,
@@ -485,14 +491,12 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 更正后的持仓
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public HoldingVO updateBatch(HoldingBatchUpdateRequest request) {
         estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
                 "持仓批次主键不能为空");
-        Holding holding = holdingMapper.selectOneById(request.getId());
-        ThrowUtils.throwIf(holding == null, HttpsCodeEnum.NOT_FOUND_ERROR,
-                "持仓批次 " + request.getId() + " 不存在或已撤销");
+        Holding holding = lockBatch(request.getId());
         ThrowUtils.throwIf(request.getShares() == null || request.getShares().signum() <= 0,
                 HttpsCodeEnum.PARAMS_ERROR, "份额必须为正数");
         ThrowUtils.throwIf(request.getCostPrice() == null || request.getCostPrice().signum() <= 0,
@@ -564,11 +568,11 @@ public class HoldingServiceImpl implements HoldingService {
                 .orderBy(HoldingChange::getId, true));
         for (HoldingChange row : rows) {
             // 更正说明也挂在同一批次上，只有真实交易才是原始买入
-            if (changeClassifier.classify(row).isTrade()) {
+            if (isEffectiveTrade(row)) {
                 return row;
             }
         }
-        return rows.isEmpty() ? null : rows.get(0);
+        return null;
     }
 
     /**
@@ -578,14 +582,12 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 是否成功
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public boolean revokeBatch(HoldingChangeRevokeRequest request) {
         estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
                 "持仓批次主键不能为空");
-        Holding holding = holdingMapper.selectOneById(request.getId());
-        ThrowUtils.throwIf(holding == null, HttpsCodeEnum.NOT_FOUND_ERROR,
-                "持仓批次 " + request.getId() + " 不存在或已撤销");
+        Holding holding = lockBatch(request.getId());
         BigDecimal sold = soldShares(holding);
         ThrowUtils.throwIf(sold.signum() > 0, HttpsCodeEnum.PARAMS_ERROR,
                 "该批次已卖出 " + plain(sold) + " 份，撤销会让卖出口径对不上，请改为更正份额");
@@ -627,7 +629,7 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 是否成功
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public boolean updateSellChange(HoldingChangeUpdateRequest request) {
         estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
@@ -635,11 +637,9 @@ public class HoldingServiceImpl implements HoldingService {
         ThrowUtils.throwIf(request.getTradeDate() == null && request.getUnitPrice() == null
                         && request.getShares() == null,
                 HttpsCodeEnum.PARAMS_ERROR, "日期、净值与份额至少填一个");
-        HoldingChange change = holdingChangeMapper.selectOneById(request.getId());
-        ThrowUtils.throwIf(change == null, HttpsCodeEnum.NOT_FOUND_ERROR,
-                "变动记录 " + request.getId() + " 不存在");
-        ThrowUtils.throwIf(!changeClassifier.classify(change).isTrade(), HttpsCodeEnum.PARAMS_ERROR,
-                "审计说明或待复核记录不能更正，请更正对应的原始交易");
+        HoldingChange change = lockChange(request.getId());
+        ThrowUtils.throwIf(!isEffectiveTrade(change), HttpsCodeEnum.PARAMS_ERROR,
+                "已撤销、审计或待复核记录不能更正，请更正对应的有效交易");
         ThrowUtils.throwIf(request.getTradeDate() != null && request.getTradeDate().isAfter(fundClock.today()),
                 HttpsCodeEnum.PARAMS_ERROR, "业务日期不能晚于今天");
 
@@ -721,16 +721,14 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 是否成功
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public boolean deleteChange(HoldingChangeRevokeRequest request) {
         estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null || request.getId() == null, HttpsCodeEnum.PARAMS_ERROR,
                 "变动记录主键不能为空");
-        HoldingChange change = holdingChangeMapper.selectOneById(request.getId());
-        ThrowUtils.throwIf(change == null, HttpsCodeEnum.NOT_FOUND_ERROR,
-                "变动记录 " + request.getId() + " 不存在");
-        ThrowUtils.throwIf(!changeClassifier.classify(change).isTrade(), HttpsCodeEnum.PARAMS_ERROR,
-                "审计说明或待复核记录不能删除，请操作对应的原始交易");
+        HoldingChange change = lockChange(request.getId());
+        ThrowUtils.throwIf(!isEffectiveTrade(change), HttpsCodeEnum.PARAMS_ERROR,
+                "已撤销、审计或待复核记录不能删除，请操作对应的有效交易");
         // 卖出已经按 FIFO 扣减过批次，直接删记录会让份额对不上，必须走撤销批次
         ThrowUtils.throwIf(change.getChangeType() == HoldingChangeType.SELL,
                 HttpsCodeEnum.PARAMS_ERROR,
@@ -762,7 +760,7 @@ public class HoldingServiceImpl implements HoldingService {
      * @return 转出与转入的变动后状态
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public HoldingConvertVO convert(HoldingConvertRequest request) {
         estimateCacheInvalidator.invalidateAfterCommit();
         ThrowUtils.throwIf(request == null, HttpsCodeEnum.PARAMS_ERROR);
@@ -780,6 +778,7 @@ public class HoldingServiceImpl implements HoldingService {
         ThrowUtils.throwIf(request.getToCostPrice() == null || request.getToCostPrice().signum() <= 0,
                 HttpsCodeEnum.PARAMS_ERROR, "转入成本价必须为正数");
 
+        ledgerReplayer.lockForMutation(List.of(fromKey, toKey));
         Variety toVariety = varietyMapper.selectOneByQuery(QueryWrapper.create()
                 .eq(Variety::getVarietyKey, toKey));
         ThrowUtils.throwIf(toVariety == null, HttpsCodeEnum.PARAMS_ERROR,
@@ -791,6 +790,7 @@ public class HoldingServiceImpl implements HoldingService {
         sellRequest.setVarietyKey(fromKey);
         sellRequest.setShares(request.getShares());
         sellRequest.setTradeDate(request.getOpenDate());
+        sellRequest.setNote("基金转换转出至 " + toKey);
         sell(sellRequest);
 
         HoldingBuyRequest buyRequest = new HoldingBuyRequest();
@@ -877,7 +877,7 @@ public class HoldingServiceImpl implements HoldingService {
                 .eq(HoldingChange::getChangeType, HoldingChangeType.BUY)
                 .orderBy(HoldingChange::getId, true));
         HoldingChange original = changes.stream()
-                .filter(change -> changeClassifier.classify(change).isTrade())
+                .filter(this::isEffectiveTrade)
                 .findFirst().orElse(null);
         if (original != null && original.getShares() != null) {
             // 买入留痕的份额就是该批次最初的份额，卖出会就地扣减 holding.shares
@@ -887,7 +887,7 @@ public class HoldingServiceImpl implements HoldingService {
         List<HoldingChange> sells = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, holding.getVarietyKey())
                 .eq(HoldingChange::getChangeType, HoldingChangeType.SELL));
-        if (sells.stream().anyMatch(change -> changeClassifier.classify(change).isTrade())) {
+        if (sells.stream().anyMatch(this::isEffectiveTrade)) {
             throw new BusinessException(HttpsCodeEnum.PARAMS_ERROR,
                     "该品种已有卖出记录，但这一批次是早期录入、无法确认是否被扣减，请改用「更正」修改份额与成本");
         }
@@ -940,6 +940,49 @@ public class HoldingServiceImpl implements HoldingService {
      */
     private HoldingSourceType sourceTypeOf(String tradeNo) {
         return tradeNo == null || tradeNo.isBlank() ? HoldingSourceType.MANUAL : HoldingSourceType.ALIPAY_IMPORT;
+    }
+
+    /**
+     * 锁定品种并重新读取可修改的持仓批次
+     */
+    private Holding lockBatch(Long id) {
+        Holding holding = holdingMapper.selectOneById(id);
+        ThrowUtils.throwIf(holding == null, HttpsCodeEnum.NOT_FOUND_ERROR, "持仓批次不存在或已撤销");
+        ledgerReplayer.lockForMutation(List.of(holding.getVarietyKey()));
+        ledgerReplayer.assertNoUnresolvedRevocation(holding.getVarietyKey());
+        holding = holdingMapper.selectOneById(id);
+        ThrowUtils.throwIf(holding == null, HttpsCodeEnum.NOT_FOUND_ERROR, "持仓批次不存在或已撤销");
+        return holding;
+    }
+
+    /**
+     * 锁定品种并重新读取可修改的交易流水
+     */
+    private HoldingChange lockChange(Long id) {
+        HoldingChange change = holdingChangeMapper.selectOneById(id);
+        ThrowUtils.throwIf(change == null, HttpsCodeEnum.NOT_FOUND_ERROR, "变动记录不存在");
+        ledgerReplayer.lockForMutation(List.of(change.getVarietyKey()));
+        ledgerReplayer.assertNoUnresolvedRevocation(change.getVarietyKey());
+        change = holdingChangeMapper.selectOneById(id);
+        ThrowUtils.throwIf(change == null, HttpsCodeEnum.NOT_FOUND_ERROR, "变动记录不存在");
+        return change;
+    }
+
+    /**
+     * 取完整流水解析撤销关联后判断该条是否仍为有效交易
+     *
+     * @param change 目标流水
+     * @return 未被撤销的真实交易返回 true
+     */
+    private boolean isEffectiveTrade(HoldingChange change) {
+        if (change == null || change.getVarietyKey() == null) {
+            return false;
+        }
+        List<HoldingChange> all = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .eq(HoldingChange::getVarietyKey, change.getVarietyKey()));
+        List<HoldingChangeClassifier.ResolvedChange> resolved = changeClassifier.resolve(all);
+        return resolved.stream()
+                .anyMatch(item -> Objects.equals(item.change().getId(), change.getId()) && item.isEffectiveTrade());
     }
 
     /**

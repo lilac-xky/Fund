@@ -35,6 +35,8 @@ public class SchemaColumnUpgrader implements ApplicationRunner {
         errorColumns.put("holdingCutoffDate", "DATE DEFAULT NULL COMMENT '当时持仓截止日'");
         errorColumns.put("holdingDisclosureDate", "DATE DEFAULT NULL COMMENT '当时持仓披露日'");
         errorColumns.put("estimateSource", "VARCHAR(16) DEFAULT NULL COMMENT '预估来源 SNAPSHOT / RECOMPUTED'");
+        errorColumns.put("batchId", "BIGINT DEFAULT NULL COMMENT '校准使用的正式批次主键'");
+        errorColumns.put("snapshotId", "BIGINT DEFAULT NULL COMMENT '校准使用的预估留存主键'");
         REQUIRED_COLUMNS.put("estimate_error", errorColumns);
         // 混合型只给方向与区间时没有点估计，这两列必须允许为空，否则只能写假数字
         NULLABLE_COLUMNS.put("estimate_error", List.of("estimatedChange", "errorValue"));
@@ -44,6 +46,8 @@ public class SchemaColumnUpgrader implements ApplicationRunner {
                 "DECIMAL(12, 6) DEFAULT NULL COMMENT '当时内部点估计，百分点；B 档专用，只供区间残差统计'");
         snapshotColumns.put("batchId",
                 "BIGINT DEFAULT NULL COMMENT '所属正式预估批次，旧版留存为空'");
+        snapshotColumns.put("quoteDateSource",
+                "VARCHAR(48) DEFAULT NULL COMMENT '行情日期来源；旧版未知为空'");
         REQUIRED_COLUMNS.put("estimate_snapshot", snapshotColumns);
 
         Map<String, String> netWorthColumns = new LinkedHashMap<>();
@@ -64,6 +68,8 @@ public class SchemaColumnUpgrader implements ApplicationRunner {
                 "VARCHAR(24) DEFAULT NULL COMMENT '来源渠道 MANUAL / ALIPAY_IMPORT / SYSTEM；旧记录为空'");
         changeColumns.put("relatedChangeId",
                 "BIGINT DEFAULT NULL COMMENT '审计说明指向的原始留痕主键'");
+        changeColumns.put("replayOrder",
+                "BIGINT DEFAULT NULL COMMENT '回放稳定排序键，等价账单替换沿用原买入实际排序键；为空按默认规则推算'");
         REQUIRED_COLUMNS.put("holding_change", changeColumns);
 
         Map<String, String> varietyColumns = new LinkedHashMap<>();
@@ -72,6 +78,13 @@ public class SchemaColumnUpgrader implements ApplicationRunner {
         varietyColumns.put("dividendOverrides",
                 "VARCHAR(1024) DEFAULT NULL COMMENT '逐次除息的分红方式覆盖，JSON：日期到 CASH/REINVEST'");
         REQUIRED_COLUMNS.put("variety", varietyColumns);
+
+        Map<String, String> sendColumns = new LinkedHashMap<>();
+        sendColumns.put("everSucceeded",
+                "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '该时点是否曾至少成功投递一次'");
+        sendColumns.put("attemptCount", "INT NOT NULL DEFAULT 0 COMMENT '投递尝试次数'");
+        sendColumns.put("lastAttemptContentPath", "VARCHAR(255) DEFAULT NULL COMMENT '最近一次投递尝试的正文路径'");
+        REQUIRED_COLUMNS.put("send_record", sendColumns);
     }
 
     @Resource

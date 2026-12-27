@@ -98,6 +98,97 @@ class HoldingChangeClassifierTest {
     }
 
     /**
+     * 误指真实卖出、跨品种和批次冲突的撤销都不能撤销原交易
+     */
+    @Test
+    @DisplayName("异常撤销保留原交易并标撤销说明待复核")
+    void invalidRevocationsDoNotRestoreSoldShares() {
+        HoldingChange sell = trade(2L, HoldingChangeType.SELL, "OF:A", 20L);
+        HoldingChange revokeSell = revocation(3L, "OF:A", 20L, 2L);
+        var sellResult = classifier.resolve(java.util.List.of(sell, revokeSell));
+        assertThat(sellResult.get(0).isEffectiveTrade()).isTrue();
+        assertThat(sellResult.get(1).isEffectiveTrade()).isFalse();
+        assertThat(sellResult.get(1).needsReview()).isTrue();
+
+        HoldingChange crossBuy = trade(4L, HoldingChangeType.BUY, "OF:A", 30L);
+        HoldingChange crossRevoke = revocation(5L, "OF:B", null, 4L);
+        var crossResult = classifier.resolve(java.util.List.of(crossBuy, crossRevoke));
+        assertThat(crossResult.get(0).isEffectiveTrade()).isTrue();
+        assertThat(crossResult.get(1).needsReview()).isTrue();
+
+        HoldingChange batchBuy = trade(6L, HoldingChangeType.BUY, "OF:A", 40L);
+        HoldingChange batchRevoke = revocation(7L, "OF:A", 41L, 6L);
+        var batchResult = classifier.resolve(java.util.List.of(batchBuy, batchRevoke));
+        assertThat(batchResult.get(0).isEffectiveTrade()).isTrue();
+        assertThat(batchResult.get(1).needsReview()).isTrue();
+    }
+
+    /**
+     * 旧撤销只有 holdingId 且有多个买入候选时不任选，主键在分页外仍按完整流水定位
+     */
+    @Test
+    @DisplayName("多候选待复核且分页外主键仍可关联")
+    void ambiguousLegacyCandidateAndRemoteRelatedId() {
+        HoldingChange buyA = trade(10L, HoldingChangeType.BUY, "OF:A", 50L);
+        HoldingChange buyB = trade(11L, HoldingChangeType.BUY, "OF:A", 50L);
+        HoldingChange ambiguous = revocation(12L, "OF:A", 50L, null);
+        var ambiguousResult = classifier.resolve(java.util.List.of(buyA, buyB, ambiguous));
+        assertThat(ambiguousResult.get(0).isEffectiveTrade()).isTrue();
+        assertThat(ambiguousResult.get(1).isEffectiveTrade()).isTrue();
+        assertThat(ambiguousResult.get(2).needsReview()).isTrue();
+
+        HoldingChange firstBuy = trade(20L, HoldingChangeType.BUY, "OF:C", 60L);
+        java.util.List<HoldingChange> full = new java.util.ArrayList<>();
+        full.add(firstBuy);
+        for (long id = 21; id < 40; id++) {
+            full.add(trade(id, HoldingChangeType.BUY, "OF:D", id + 100));
+        }
+        full.add(revocation(99L, "OF:C", 60L, 20L));
+        var fullResult = classifier.resolve(full);
+        assertThat(fullResult.get(0).isEffectiveTrade()).isFalse();
+        assertThat(fullResult.get(full.size() - 1).needsReview()).isFalse();
+    }
+
+    /**
+     * 构造结构化真实交易
+     *
+     * @param id 主键
+     * @param type 买入或卖出
+     * @param key 品种主键
+     * @param holdingId 批次主键
+     * @return 流水
+     */
+    private HoldingChange trade(long id, HoldingChangeType type, String key, Long holdingId) {
+        HoldingChange change = new HoldingChange();
+        change.setId(id);
+        change.setChangeType(type);
+        change.setRecordType(HoldingRecordType.TRADE);
+        change.setVarietyKey(key);
+        change.setHoldingId(holdingId);
+        return change;
+    }
+
+    /**
+     * 构造结构化撤销说明
+     *
+     * @param id 主键
+     * @param key 品种主键
+     * @param holdingId 批次主键
+     * @param relatedId 明确关联主键
+     * @return 撤销说明
+     */
+    private HoldingChange revocation(long id, String key, Long holdingId, Long relatedId) {
+        HoldingChange change = new HoldingChange();
+        change.setId(id);
+        change.setChangeType(HoldingChangeType.BUY);
+        change.setRecordType(HoldingRecordType.REVOCATION);
+        change.setVarietyKey(key);
+        change.setHoldingId(holdingId);
+        change.setRelatedChangeId(relatedId);
+        return change;
+    }
+
+    /**
      * 构造一条没有结构化字段的旧留痕
      *
      * @param note 旧备注

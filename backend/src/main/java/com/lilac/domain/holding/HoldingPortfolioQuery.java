@@ -173,8 +173,9 @@ public class HoldingPortfolioQuery {
         List<HoldingChange> changes = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, varietyKey)
                 .orderBy(HoldingChange::getOpenDate, false));
-        List<HoldingChange> trades = changes.stream()
-                .filter(change -> changeClassifier.classify(change).isTrade())
+        List<HoldingChange> trades = changeClassifier.resolve(changes).stream()
+                .filter(HoldingChangeClassifier.ResolvedChange::isEffectiveTrade)
+                .map(HoldingChangeClassifier.ResolvedChange::change)
                 .toList();
         BigDecimal buyTotal = trades.stream()
                 .filter(change -> change.getChangeType() == HoldingChangeType.BUY)
@@ -203,19 +204,25 @@ public class HoldingPortfolioQuery {
     public List<HoldingChangeVO> listChanges(HoldingChangeQueryRequest request) {
         HoldingChangeQueryRequest query = request == null ? new HoldingChangeQueryRequest() : request;
         int limit = query.getLimit() == null || query.getLimit() <= 0 ? DEFAULT_CHANGE_LIMIT : query.getLimit();
-        List<HoldingChange> rows = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+        List<HoldingChange> all = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, query.getVarietyKey(), query.getVarietyKey() != null)
-                .eq(HoldingChange::getChangeType, query.getChangeType(), query.getChangeType() != null)
-                .orderBy(HoldingChange::getId, false)
-                .limit(limit));
-        List<HoldingChangeVO> result = BeanUtil.copyToList(rows, HoldingChangeVO.class);
-        for (int i = 0; i < rows.size(); i++) {
-            HoldingChangeClassifier.Classification classification = changeClassifier.classify(rows.get(i));
+                .orderBy(HoldingChange::getId, false));
+        List<HoldingChangeClassifier.ResolvedChange> selected = changeClassifier.resolve(all).stream()
+                .filter(item -> query.getChangeType() == null
+                        || query.getChangeType().equals(item.change().getChangeType()))
+                .limit(limit)
+                .toList();
+        List<HoldingChangeVO> result = BeanUtil.copyToList(selected.stream()
+                .map(HoldingChangeClassifier.ResolvedChange::change).toList(), HoldingChangeVO.class);
+        for (int i = 0; i < selected.size(); i++) {
+            HoldingChangeClassifier.ResolvedChange item = selected.get(i);
+            HoldingChangeClassifier.Classification classification = item.classification();
             HoldingChangeVO vo = result.get(i);
             vo.setRecordType(classification.recordType());
             vo.setSourceType(classification.sourceType());
             vo.setRelatedChangeId(classification.relatedChangeId());
-            vo.setNeedsReview(classification.needsReview());
+            vo.setNeedsReview(item.needsReview());
+            vo.setEffective(item.effective());
         }
         fillVarietyNames(result);
         return result;

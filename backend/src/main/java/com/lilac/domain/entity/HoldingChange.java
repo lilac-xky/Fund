@@ -82,4 +82,9 @@ public class HoldingChange extends BaseEntity {
      * 审计说明指向的原始留痕主键
      */
     private Long relatedChangeId;
+
+    /**
+     * 回放的稳定排序键，等价账单替换沿用原买入实际使用的排序键；为空按默认规则推算
+     */
+    private Long replayOrder;
 }

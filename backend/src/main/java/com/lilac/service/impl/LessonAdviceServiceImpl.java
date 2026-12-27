@@ -147,7 +147,8 @@ public class LessonAdviceServiceImpl implements LessonAdviceService {
             return items;
         }
         for (HoldingChangeVO change : changes) {
-            if (change.getRecordType() != HoldingRecordType.TRADE) {
+            if (change.getRecordType() != HoldingRecordType.TRADE
+                    || Boolean.FALSE.equals(change.getEffective())) {
                 continue;
             }
             for (LessonAlertVO vo : checkOne(change, changes, plan)) {
@@ -276,6 +277,7 @@ public class LessonAdviceServiceImpl implements LessonAdviceService {
         for (HoldingChangeVO other : all) {
             if (other.getChangeType() == HoldingChangeType.SELL
                     && other.getRecordType() == HoldingRecordType.TRADE
+                    && !Boolean.FALSE.equals(other.getEffective())
                     && other.getOpenDate() != null && other.getOpenDate().equals(buy.getOpenDate())
                     && !other.getVarietyKey().equals(buy.getVarietyKey())) {
                 return other;
@@ -362,6 +364,7 @@ public class LessonAdviceServiceImpl implements LessonAdviceService {
         List<HoldingChangeVO> matched = new ArrayList<>();
         for (HoldingChangeVO change : holdingService.listChanges(holdingQuery)) {
             if (change.getRecordType() == HoldingRecordType.TRADE
+                    && !Boolean.FALSE.equals(change.getEffective())
                     && change.getOpenDate() != null && !change.getOpenDate().isBefore(from)) {
                 matched.add(change);
             }
