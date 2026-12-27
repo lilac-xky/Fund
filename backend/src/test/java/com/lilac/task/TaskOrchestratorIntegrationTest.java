@@ -1,7 +1,9 @@
 package com.lilac.task;
 
 import com.lilac.config.TaskProperties;
+import com.lilac.config.FundClock;
 import com.lilac.domain.dto.send.SendRecordQueryRequest;
+import com.lilac.domain.entity.EstimateFormalBatch;
 import com.lilac.domain.vo.SendRecordVO;
 import com.lilac.domain.vo.TaskOverviewVO;
 import com.lilac.domain.vo.TaskPointStatusVO;
@@ -11,6 +13,7 @@ import com.lilac.enums.SendPoint;
 import com.lilac.enums.SendStatus;
 import com.lilac.exception.BusinessException;
 import com.lilac.mapper.SendRecordMapper;
+import com.lilac.mapper.EstimateFormalBatchMapper;
 import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.SendRecordService;
 import com.lilac.task.model.PointOutcome;
@@ -64,6 +67,9 @@ class TaskOrchestratorIntegrationTest {
     @Autowired
     private SendRecordMapper sendRecordMapper;
 
+    @Autowired
+    private EstimateFormalBatchMapper estimateFormalBatchMapper;
+
     @MockitoBean
     private TaskOutcomeDispatcher taskOutcomeDispatcher;
 
@@ -74,6 +80,9 @@ class TaskOrchestratorIntegrationTest {
     private ClockGuard clockGuard;
 
     @MockitoBean
+    private FundClock fundClock;
+
+    @MockitoBean
     private com.lilac.service.NetWorthReadinessService netWorthReadinessService;
 
     /**
@@ -82,6 +91,8 @@ class TaskOrchestratorIntegrationTest {
     @BeforeEach
     void setUp() {
         sendRecordMapper.deleteByQuery(QueryWrapper.create().where("1 = 1"));
+        Mockito.when(fundClock.today()).thenReturn(FRIDAY);
+        Mockito.when(fundClock.now()).thenReturn(preCloseDue());
         taskProperties.setEnabled(true);
         taskProperties.setSchedulerEnabled(true);
         Mockito.when(taskOutcomeDispatcher.dispatch(ArgumentMatchers.any(SendPoint.class),
@@ -205,12 +216,12 @@ class TaskOrchestratorIntegrationTest {
     @Test
     @DisplayName("等待净值时不标为过期")
     void waitingShowsWaitingLabel() {
-        LocalDate today = LocalDate.now();
+        Mockito.when(fundClock.now()).thenReturn(FRIDAY.atTime(20, 0));
         Mockito.when(netWorthReadinessService.check(ArgumentMatchers.any(), ArgumentMatchers.any(),
                         ArgumentMatchers.anyBoolean()))
                 .thenReturn(waiting(2));
 
-        TaskOverviewVO overview = orchestrator.overview(today);
+        TaskOverviewVO overview = orchestrator.overview(FRIDAY);
         TaskPointStatusVO evening = overview.getItems().stream()
                 .filter(item -> item.getPoint() == SendPoint.EVENING)
                 .findFirst().orElseThrow();
@@ -218,6 +229,148 @@ class TaskOrchestratorIntegrationTest {
         assertThat(evening.getStatusLabel()).isEqualTo("等待净值");
         assertThat(evening.getOverdue()).isFalse();
         assertThat(evening.getFailReason()).contains("还差 2 只");
+    }
+
+    /**
+     * 应发时刻前手动触发必须在写台账和发信前拒绝
+     */
+    @Test
+    @DisplayName("提前手动触发正式任务零写入")
+    void earlyManualTriggerRejectedWithoutLedger() {
+        Mockito.when(fundClock.now()).thenReturn(FRIDAY.atTime(10, 0));
+
+        assertThatThrownBy(() -> orchestrator.triggerManually(SendPoint.PRE_CLOSE, FRIDAY, false))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("尚未到");
+
+        assertThat(sendRecordService.listSendRecord(queryOf(FRIDAY))).isEmpty();
+        Mockito.verify(taskOutcomeDispatcher, Mockito.never())
+                .dispatch(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.anyBoolean());
+    }
+
+    /**
+     * 未来日期不能触发生成或重发，且不写发送台账
+     */
+    @Test
+    @DisplayName("未来日期拒绝手动触发与重发")
+    void futureDateRejectedWithoutLedger() {
+        LocalDate future = FRIDAY.plusDays(1);
+
+        assertThatThrownBy(() -> orchestrator.triggerManually(SendPoint.PRE_CLOSE, future, false))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("未来");
+        assertThatThrownBy(() -> orchestrator.redeliver(SendPoint.PRE_CLOSE, future))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("未来");
+        assertThat(sendRecordService.listSendRecord(queryOf(future))).isEmpty();
+    }
+
+    /**
+     * 过去日期没有正式批次时拒绝触发，不借用今日行情
+     */
+    @Test
+    @DisplayName("历史无正式批次不能触发")
+    void pastDateWithoutBatchRejected() {
+        LocalDate later = FRIDAY.plusDays(3);
+        Mockito.when(fundClock.today()).thenReturn(later);
+        Mockito.when(fundClock.now()).thenReturn(later.atTime(10, 0));
+
+        assertThatThrownBy(() -> orchestrator.triggerManually(SendPoint.PRE_CLOSE, FRIDAY, false))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("过去日期");
+        assertThat(sendRecordService.listSendRecord(queryOf(FRIDAY))).isEmpty();
+    }
+
+    /**
+     * 仅投递缺口通知不能被当成正式成功，后续仍可重试同一时点
+     */
+    @Test
+    @DisplayName("缺口通知可重试且不永久占用正式任务")
+    void gapNoticeIsRetryable() {
+        PointOutcome gap = PointOutcome.ok("正式预估未产出，已投递缺口说明");
+        gap.setGapNotice(Boolean.TRUE);
+        gap.setContentPath("mail/gap.txt");
+        Mockito.when(taskOutcomeDispatcher.dispatch(SendPoint.PRE_CLOSE, FRIDAY, false)).thenReturn(gap);
+
+        PointOutcome first = orchestrator.triggerManually(SendPoint.PRE_CLOSE, FRIDAY, false);
+
+        assertThat(first.isSuccess()).isTrue();
+        List<SendRecordVO> failedRows = sendRecordService.listSendRecord(queryOf(FRIDAY));
+        assertThat(failedRows).hasSize(1);
+        assertThat(failedRows.get(0).getStatus()).isEqualTo(SendStatus.FAILED);
+        assertThat(failedRows.get(0).getFailReason()).contains("缺口通知");
+
+        PointOutcome retry = PointOutcome.ok("正式重试成功");
+        retry.setFormalBatchId("7788");
+        retry.setContentPath("mail/retry.txt");
+        Mockito.when(taskOutcomeDispatcher.dispatch(SendPoint.PRE_CLOSE, FRIDAY, true)).thenReturn(retry);
+        Mockito.when(estimateFormalBatchService.recordOutcome(7788L, SendStatus.RESENT, "mail/retry.txt"))
+                .thenReturn(true);
+
+        PointOutcome second = orchestrator.triggerManually(SendPoint.PRE_CLOSE, FRIDAY, false);
+
+        assertThat(second.isSuccess()).isTrue();
+        assertThat(sendRecordService.listSendRecord(queryOf(FRIDAY)).get(0).getStatus())
+                .isEqualTo(SendStatus.RESENT);
+        Mockito.verify(estimateFormalBatchService)
+                .recordOutcome(7788L, SendStatus.RESENT, "mail/retry.txt");
+    }
+
+    /**
+     * 首次成功后的明确重发失败保留曾成功事实、原成功时间与正文，巡检不再次发送
+     */
+    @Test
+    @DisplayName("重发失败保留成功事实且巡检不误判漏发")
+    void resendFailureKeepsSuccessFact() {
+        EstimateFormalBatch batch = new EstimateFormalBatch();
+        batch.setTradeDate(FRIDAY);
+        batch.setComputedAt(FRIDAY.atTime(14, 45));
+        batch.setResultJson("{}");
+        batch.setSendStatus(SendStatus.PENDING);
+        batch.setAttemptCount(0);
+        estimateFormalBatchMapper.insertSelective(batch);
+        PointOutcome first = PointOutcome.ok("首次成功");
+        first.setContentPath("mail/first.txt");
+        Mockito.when(taskOutcomeDispatcher.dispatch(SendPoint.PRE_CLOSE, FRIDAY, false)).thenReturn(first);
+        orchestrator.triggerManually(SendPoint.PRE_CLOSE, FRIDAY, false);
+        SendRecordVO success = sendRecordService.listSendRecord(queryOf(FRIDAY)).get(0);
+        assertThat(success.getEverSucceeded()).isTrue();
+        assertThat(success.getAttemptCount()).isEqualTo(1);
+        LocalDateTime firstSentAt = success.getSentTime();
+
+        PointOutcome failedDelivery = PointOutcome.fail("SMTP 重发超时");
+        failedDelivery.setContentPath("mail/failed.txt");
+        Mockito.when(taskOutcomeDispatcher.dispatchHistorical(SendPoint.PRE_CLOSE, FRIDAY, true))
+                .thenReturn(failedDelivery);
+        PointOutcome failed = orchestrator.redeliver(SendPoint.PRE_CLOSE, FRIDAY);
+
+        assertThat(failed.isSuccess()).isFalse();
+        SendRecordVO afterFailure = sendRecordService.listSendRecord(queryOf(FRIDAY)).get(0);
+        assertThat(afterFailure.getStatus()).isEqualTo(SendStatus.FAILED);
+        assertThat(afterFailure.getFailReason()).contains("重发超时");
+        assertThat(afterFailure.getEverSucceeded()).isTrue();
+        assertThat(afterFailure.getSentTime()).isEqualTo(firstSentAt);
+        assertThat(afterFailure.getContentPath()).isEqualTo("mail/first.txt");
+        assertThat(afterFailure.getLastAttemptContentPath()).isEqualTo("mail/failed.txt");
+        assertThat(afterFailure.getAttemptCount()).isEqualTo(2);
+        TaskPointStatusVO overview = orchestrator.overview(FRIDAY).getItems().stream()
+                .filter(item -> item.getPoint() == SendPoint.PRE_CLOSE).findFirst().orElseThrow();
+        assertThat(overview.getStatusLabel()).isEqualTo("重发失败（曾成功）");
+        assertThat(overview.getOverdue()).isFalse();
+
+        orchestrator.runCatchUp(FRIDAY, FRIDAY.atTime(15, 0));
+
+        Mockito.verify(taskOutcomeDispatcher).dispatch(SendPoint.PRE_CLOSE, FRIDAY, false);
+        Mockito.verify(taskOutcomeDispatcher).dispatchHistorical(SendPoint.PRE_CLOSE, FRIDAY, true);
+    }
+
+    /**
+     * 构造发送台账查询
+     *
+     * @param date 查询日期
+     * @return 查询请求
+     */
+    private SendRecordQueryRequest queryOf(LocalDate date) {
+        SendRecordQueryRequest query = new SendRecordQueryRequest();
+        query.setSendDate(date);
+        return query;
     }
 
     /**
@@ -265,7 +418,7 @@ class TaskOrchestratorIntegrationTest {
     @DisplayName("正式批次回写定时发送成功")
     void formalOutcomeRecordedAfterScheduledSend() {
         PointOutcome outcome = PointOutcome.ok("产出成功");
-        outcome.setFormalBatchId(7788L);
+        outcome.setFormalBatchId("7788");
         outcome.setContentPath("mail/pre-close.txt");
         Mockito.when(taskOutcomeDispatcher.dispatch(SendPoint.PRE_CLOSE, FRIDAY, false)).thenReturn(outcome);
         Mockito.when(estimateFormalBatchService.recordOutcome(7788L, SendStatus.SENT, "mail/pre-close.txt"))
@@ -284,7 +437,7 @@ class TaskOrchestratorIntegrationTest {
     @DisplayName("正式批次回写发送失败")
     void formalOutcomeRecordedAsFailed() {
         PointOutcome outcome = PointOutcome.fail("SMTP 认证失败");
-        outcome.setFormalBatchId(7788L);
+        outcome.setFormalBatchId("7788");
         Mockito.when(taskOutcomeDispatcher.dispatch(SendPoint.PRE_CLOSE, FRIDAY, false)).thenReturn(outcome);
 
         orchestrator.triggerManually(SendPoint.PRE_CLOSE, FRIDAY, false);

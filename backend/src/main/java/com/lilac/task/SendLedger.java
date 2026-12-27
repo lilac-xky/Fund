@@ -106,7 +106,8 @@ public class SendLedger {
      */
     public boolean alreadySent(LocalDate date, SendPoint point) {
         return find(date, point)
-                .map(item -> item.getStatus() == SendStatus.SENT || item.getStatus() == SendStatus.RESENT)
+                .map(item -> Boolean.TRUE.equals(item.getEverSucceeded())
+                        || item.getStatus() == SendStatus.SENT || item.getStatus() == SendStatus.RESENT)
                 .orElse(false);
     }
 
@@ -139,6 +140,13 @@ public class SendLedger {
         request.setStatus(status);
         request.setFailReason(failReason);
         request.setContentPath(contentPath);
+        SendRecordVO existing = find(date, point).orElse(null);
+        if (status == SendStatus.PENDING) {
+            request.setAttemptCount((existing == null || existing.getAttemptCount() == null
+                    ? 0 : existing.getAttemptCount()) + 1);
+        } else if (existing == null) {
+            request.setAttemptCount(1);
+        }
         // 只有真正发出去的状态才有发送时间，待发与失败留空以便页面区分
         if (status == SendStatus.SENT || status == SendStatus.RESENT) {
             request.setSentTime(LocalDateTime.now());

@@ -33,7 +33,12 @@ public class PointOutcome implements Serializable {
     /**
      * 收盘前正式预估批次主键，无正式批次时为空
      */
-    private Long formalBatchId;
+    private String formalBatchId;
+
+    /**
+     * 是否仅投递了正式预估缺口通知，正式批次尚未产出
+     */
+    private Boolean gapNotice;
 
     private static final long serialVersionUID = 1L;
 

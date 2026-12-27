@@ -6,12 +6,14 @@ import com.lilac.domain.dto.send.SendRecordSaveRequest;
 import com.lilac.domain.entity.SendRecord;
 import com.lilac.domain.vo.SendRecordVO;
 import com.lilac.enums.HttpsCodeEnum;
+import com.lilac.enums.SendStatus;
 import com.lilac.mapper.SendRecordMapper;
 import com.lilac.service.SendRecordService;
 import com.lilac.utils.ThrowUtils;
 import com.mybatisflex.core.query.QueryWrapper;
+import com.mybatisflex.core.update.UpdateChain;
+import org.springframework.transaction.annotation.Transactional;
 import jakarta.annotation.Resource;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -19,7 +21,6 @@ import java.util.List;
 /**
  * 发送留痕业务实现
  */
-@Slf4j
 @Service
 public class SendRecordServiceImpl implements SendRecordService {
 
@@ -51,19 +52,52 @@ public class SendRecordServiceImpl implements SendRecordService {
      * @return 是否成功
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public boolean saveSendRecord(SendRecordSaveRequest request) {
         ThrowUtils.throwIf(request == null, HttpsCodeEnum.PARAMS_ERROR);
         ThrowUtils.throwIf(request.getSendDate() == null || request.getSendPoint() == null,
                 HttpsCodeEnum.PARAMS_ERROR, "发送日期与时点不能为空");
         SendRecord record = BeanUtil.copyProperties(request, SendRecord.class);
+        boolean requestSucceeded = isSuccess(request.getStatus());
+        record.setLastAttemptContentPath(request.getContentPath());
         List<SendRecord> existing = sendRecordMapper.selectListByQuery(QueryWrapper.create()
                 .eq(SendRecord::getSendDate, request.getSendDate())
                 .eq(SendRecord::getSendPoint, request.getSendPoint()));
         if (existing.isEmpty()) {
+            if (record.getAttemptCount() == null && request.getStatus() != com.lilac.enums.SendStatus.PENDING) {
+                record.setAttemptCount(1);
+            }
+            record.setEverSucceeded(requestSucceeded);
             return sendRecordMapper.insertSelective(record) > 0;
         }
+        SendRecord old = existing.get(0);
+        boolean previouslySucceeded = Boolean.TRUE.equals(old.getEverSucceeded()) || isSuccess(old.getStatus());
+        if (record.getAttemptCount() == null) {
+            record.setAttemptCount(old.getAttemptCount());
+        }
+        if (previouslySucceeded || requestSucceeded) {
+            record.setEverSucceeded(Boolean.TRUE);
+            if (record.getSentTime() == null) {
+                record.setSentTime(old.getSentTime());
+            }
+            if (!requestSucceeded && previouslySucceeded) {
+                record.setContentPath(old.getContentPath());
+            }
+        }
         // 沿用已存在行的主键，否则会写成新行并撞上「日期 + 时点」唯一索引
-        record.setId(existing.get(0).getId());
-        return sendRecordMapper.update(record) > 0;
+        record.setId(old.getId());
+        boolean updated = sendRecordMapper.update(record) > 0;
+        if (updated && requestSucceeded) {
+            UpdateChain.of(sendRecordMapper).set(SendRecord::getFailReason, null)
+                    .where(SendRecord::getId).eq(record.getId()).update();
+        }
+        return updated;
+    }
+
+    /**
+     * 判断发送状态是否代表一次成功投递
+     */
+    private boolean isSuccess(SendStatus status) {
+        return status == SendStatus.SENT || status == SendStatus.RESENT;
     }
 }

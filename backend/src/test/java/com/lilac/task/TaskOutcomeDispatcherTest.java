@@ -191,7 +191,7 @@ class TaskOutcomeDispatcherTest {
         PointOutcome outcome = new TaskOutcomeDispatcher(estimateService, calibrationService,
                 estimateFormalBatchService, provider).dispatch(SendPoint.PRE_CLOSE, TRADE_DATE, false);
 
-        assertThat(outcome.getFormalBatchId()).isEqualTo(7788L);
+        assertThat(outcome.getFormalBatchId()).isEqualTo("7788");
         assertThat(sent).containsExactly(frozen);
         verify(estimateService, never()).estimateBatch(any());
     }

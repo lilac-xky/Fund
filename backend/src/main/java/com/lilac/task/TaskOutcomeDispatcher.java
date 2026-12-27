@@ -58,17 +58,40 @@ public class TaskOutcomeDispatcher {
      * @return 产出结果
      */
     public PointOutcome dispatch(SendPoint point, LocalDate tradeDate, boolean resend) {
-        EstimateFormalBatchVO formalBatch = point == SendPoint.PRE_CLOSE ? prepareFormal(tradeDate) : null;
+        return dispatch(point, tradeDate, resend, false);
+    }
+
+    /**
+     * 使用指定交易日的历史正文发送或重发提醒
+     */
+    public PointOutcome dispatchHistorical(SendPoint point, LocalDate tradeDate, boolean resend) {
+        return dispatch(point, tradeDate, resend, true);
+    }
+
+    /**
+     * 分派当日计算或历史投递并统一记录批次及执行结果
+     */
+    private PointOutcome dispatch(SendPoint point, LocalDate tradeDate, boolean resend, boolean historical) {
+        EstimateFormalBatchVO formalBatch = null;
         try {
-            PointOutcome outcome = switch (point) {
+            if (point == SendPoint.PRE_CLOSE) {
+                formalBatch = historical ? estimateFormalBatchService.find(tradeDate) : prepareFormal(tradeDate);
+                if (historical && (formalBatch == null || formalBatch.getEstimate() == null)) {
+                    return PointOutcome.fail("该交易日的正式批次固定结果缺失，无法重发");
+                }
+            }
+            PointOutcome outcome = historical ? sendHistorical(point, tradeDate, resend) : switch (point) {
                 case MORNING -> morning(tradeDate, resend);
                 case NOON -> noon(tradeDate, resend);
                 case PRE_CLOSE -> fromEstimate(SendPoint.PRE_CLOSE, tradeDate,
                         formalBatch == null ? null : formalBatch.getEstimate(), resend);
                 case EVENING -> evening(tradeDate, resend);
             };
+            if (point == SendPoint.PRE_CLOSE && formalBatch == null) {
+                outcome.setGapNotice(Boolean.TRUE);
+            }
             if (formalBatch != null) {
-                outcome.setFormalBatchId(formalBatch.getId());
+                outcome.setFormalBatchId(java.util.Objects.toString(formalBatch.getId(), null));
             }
             return outcome;
         } catch (ReminderDeliveryException e) {
@@ -76,7 +99,7 @@ public class TaskOutcomeDispatcher {
             PointOutcome outcome = PointOutcome.fail(e.getMessage());
             outcome.setContentPath(e.getContentPath());
             if (formalBatch != null) {
-                outcome.setFormalBatchId(formalBatch.getId());
+                outcome.setFormalBatchId(java.util.Objects.toString(formalBatch.getId(), null));
             }
             return outcome;
         } catch (RuntimeException e) {
@@ -84,10 +107,24 @@ public class TaskOutcomeDispatcher {
             PointOutcome outcome = PointOutcome.fail(
                     e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
             if (formalBatch != null) {
-                outcome.setFormalBatchId(formalBatch.getId());
+                outcome.setFormalBatchId(java.util.Objects.toString(formalBatch.getId(), null));
             }
             return outcome;
         }
+    }
+
+    /**
+     * 调用历史邮件出口，跳过实时预估与策略装配
+     */
+    private PointOutcome sendHistorical(SendPoint point, LocalDate tradeDate, boolean resend) {
+        ReminderMailPort port = reminderMailPorts.getIfAvailable();
+        if (port == null) {
+            return PointOutcome.fail("提醒邮件通道未接入");
+        }
+        String contentPath = port.sendHistorical(point, tradeDate, resend);
+        PointOutcome outcome = PointOutcome.ok("已发送 " + tradeDate + " " + point.getLabel() + " 的历史邮件");
+        outcome.setContentPath(contentPath);
+        return outcome;
     }
 
     /**

@@ -8,6 +8,7 @@ import com.lilac.domain.vo.CalibrationResultVO;
 import com.lilac.domain.vo.DividendAdviceVO;
 import com.lilac.domain.vo.DividendAdvisoryVO;
 import com.lilac.domain.vo.EstimateBatchVO;
+import com.lilac.domain.vo.EstimateFormalBatchVO;
 import com.lilac.domain.vo.EstimateVO;
 import com.lilac.domain.vo.GridAdvisoryVO;
 import com.lilac.domain.vo.HoldingVO;
@@ -102,6 +103,11 @@ public class MailContentBuilder {
         content.setPoint(point);
         content.setTradeDate(tradeDate);
         content.setCalibration(calibration);
+        markBackfill(content, estimate);
+        if (point == SendPoint.EVENING) {
+            content.setDataCutoffDate(tradeDate);
+            return content;
+        }
         List<VarietyVO> varieties = holdingVarieties();
         content.setVarietyCount(varieties.size());
         if (varieties.isEmpty()) {
@@ -109,10 +115,7 @@ public class MailContentBuilder {
         }
         Map<String, VarietyVO> varietyMap = new LinkedHashMap<>();
         varieties.forEach(variety -> varietyMap.put(variety.getVarietyKey(), variety));
-        // 晚上讲的是预估准不准，没有当日预估可讲，只带校准段
-        if (point != SendPoint.EVENING) {
-            fillEstimates(content, estimate, varietyMap);
-        }
+        fillEstimates(content, estimate, varietyMap);
         // 策略类段落只进收盘前那封，盘中每半小时发一次会把手机刷屏
         if (point == SendPoint.PRE_CLOSE) {
             fillDividends(content, varieties);
@@ -123,6 +126,76 @@ public class MailContentBuilder {
         }
         fillDataCutoff(content, estimate, varieties);
         return content;
+    }
+
+    /**
+     * 按固定正式批次还原历史预估，不读取当前持仓、当前品种或今日策略
+     *
+     * @param point       时点
+     * @param tradeDate   交易日
+     * @param batch       该交易日正式批次
+     * @param calibration 晚间校准结果
+     * @return 历史邮件模型
+     */
+    public MailContent buildHistorical(SendPoint point, LocalDate tradeDate, EstimateFormalBatchVO batch,
+                                       CalibrationResultVO calibration) {
+        MailContent content = new MailContent();
+        content.setPoint(point);
+        content.setTradeDate(tradeDate);
+        content.setCalibration(calibration);
+        if (point == SendPoint.EVENING) {
+            content.setDataCutoffDate(tradeDate);
+            content.setSourceNotice("历史晚间内容按校准结果与缺口还原，不读取当前持仓");
+            return content;
+        }
+        if (point == SendPoint.MORNING || point == SendPoint.NOON) {
+            content.setEstimateUnavailableReason("历史" + point.getLabel() + "邮件来源缺失");
+            content.setSourceNotice("历史" + point.getLabel() + "来源缺失：未沉淀固定结果且原归档不存在，不能用收盘前批次或今日数据补齐");
+            return content;
+        }
+        EstimateBatchVO estimate = batch == null ? null : batch.getEstimate();
+        if (estimate == null) {
+            content.setEstimateUnavailableReason("历史正式批次固定结果缺失");
+            content.setSourceNotice("历史正式批次缺失，无法还原当时的名单与预估；不使用当前持仓、实时缓存或今日策略补齐");
+            return content;
+        }
+        Map<String, VarietyVO> empty = Map.of();
+        content.setVarietyCount(estimate.getRequested() == null
+                ? safeSize(estimate.getItems()) + safeSize(estimate.getUnavailableItems()) : estimate.getRequested());
+        content.setOverallChange(estimate.getOverallChange());
+        content.setOverallNote(estimate.getOverallNote());
+        content.setTradingHours(estimate.getTradingHours());
+        fillRows(content.getItems(), estimate.getItems(), empty);
+        fillRows(content.getUnavailableItems(), estimate.getUnavailableItems(), empty);
+        content.setQuoteDate(estimate.getDataDate());
+        content.setDataCutoffDate(estimate.getDataDate() == null ? tradeDate : estimate.getDataDate());
+        content.setSourceNotice("历史预估按固定批次还原正式固定结果；仅恢复当时名单、数量、分类与预估，未能复原策略提醒原正文");
+        markBackfill(content, estimate);
+        return content;
+    }
+
+    /**
+     * 标记盘后补算的实际计算时间，正文对使用者可见
+     *
+     * @param content  邮件模型
+     * @param estimate 预估结果
+     */
+    private void markBackfill(MailContent content, EstimateBatchVO estimate) {
+        if (estimate == null || !Boolean.TRUE.equals(estimate.getAfterClose())) {
+            return;
+        }
+        String prefix = "盘后补算：实际计算时间 " + estimate.getComputedAt() + "，并非当时实时产出";
+        content.setSourceNotice(content.getSourceNotice() == null ? prefix : content.getSourceNotice() + "；" + prefix);
+    }
+
+    /**
+     * 安全计算列表大小
+     *
+     * @param list 列表
+     * @return 非负大小
+     */
+    private int safeSize(List<?> list) {
+        return list == null ? 0 : list.size();
     }
 
     /**

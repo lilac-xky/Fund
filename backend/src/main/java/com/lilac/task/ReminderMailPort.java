@@ -24,4 +24,11 @@ public interface ReminderMailPort {
      */
     String send(SendPoint point, LocalDate tradeDate, EstimateBatchVO estimate,
                 CalibrationResultVO calibration, boolean resend);
+
+    /**
+     * 从对应日期的归档或留存发送历史正文
+     */
+    default String sendHistorical(SendPoint point, LocalDate tradeDate, boolean resend) {
+        throw new ReminderDeliveryException("邮件出口未接入历史正文", null);
+    }
 }

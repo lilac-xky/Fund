@@ -1,19 +1,21 @@
 package com.lilac.controller;
 
-import com.lilac.domain.dto.estimate.EstimateBatchRequest;
 import com.lilac.domain.result.Result;
 import com.lilac.domain.vo.EstimateBatchVO;
 import com.lilac.domain.vo.MailPreviewVO;
 import com.lilac.domain.vo.MailStatusVO;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.enums.SendPoint;
+import com.lilac.mail.HistoricalMail;
 import com.lilac.mail.MailContent;
 import com.lilac.mail.MailContentBuilder;
 import com.lilac.mail.MailRenderer;
 import com.lilac.mail.SmtpSettingsResolver;
 import com.lilac.service.EstimateService;
+import com.lilac.config.FundClock;
 import com.lilac.task.TaskOrchestrator;
 import com.lilac.task.model.PointOutcome;
+import com.lilac.utils.ThrowUtils;
 import jakarta.annotation.Resource;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -46,6 +48,12 @@ public class MailController {
     @Resource
     private TaskOrchestrator taskOrchestrator;
 
+    @Resource
+    private FundClock fundClock;
+
+    @Resource
+    private HistoricalMail historicalMail;
+
     /**
      * 查询邮件通道是否就绪，只回「已配置 / 未配置」，不回显授权码
      */
@@ -67,7 +75,12 @@ public class MailController {
             @RequestParam(value = "point", required = false, defaultValue = "PRE_CLOSE") SendPoint point,
             @RequestParam(value = "tradeDate", required = false)
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate tradeDate) {
-        LocalDate date = tradeDate == null ? LocalDate.now() : tradeDate;
+        LocalDate today = fundClock.today();
+        LocalDate date = tradeDate == null ? today : tradeDate;
+        ThrowUtils.throwIf(date.isAfter(today), HttpsCodeEnum.PARAMS_ERROR, "未来日期不能预览邮件");
+        if (date.isBefore(today)) {
+            return Result.success(historicalMail.resolve(point, date));
+        }
         EstimateBatchVO estimate = point == SendPoint.EVENING ? null : estimateService.estimateBatch(null);
         MailContent content = mailContentBuilder.build(point, date, estimate, null);
         MailPreviewVO vo = new MailPreviewVO();
@@ -85,12 +98,10 @@ public class MailController {
             @RequestParam(value = "point", required = false, defaultValue = "PRE_CLOSE") SendPoint point,
             @RequestParam(value = "tradeDate", required = false)
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate tradeDate) {
-        LocalDate date = tradeDate == null ? LocalDate.now() : tradeDate;
-        // 走编排器补发，成功与失败都会进发送留痕，页面上才能看到「补发过、失败在哪」
-        PointOutcome outcome = taskOrchestrator.triggerManually(point, date, true);
-        if (!outcome.isSuccess()) {
-            return Result.error(HttpsCodeEnum.OPERATION_ERROR.getCode(), outcome.getFailReason());
-        }
+        LocalDate date = tradeDate == null ? fundClock.today() : tradeDate;
+        // 走明确重发路径，成功与失败都会进发送留痕，页面上才能看到「补发过、失败在哪」
+        PointOutcome outcome = taskOrchestrator.redeliver(point, date);
+        ThrowUtils.throwIf(!outcome.isSuccess(), HttpsCodeEnum.OPERATION_ERROR, outcome.getFailReason());
         return Result.success(outcome.getDetail());
     }
 }
