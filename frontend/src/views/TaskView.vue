@@ -93,19 +93,22 @@
                     失败原因：{{ item.failReason }}
                   </p>
                   <p v-if="item.contentPath" class="app-point__path">
-                    内容留存：{{ item.contentPath }}
+                    {{ item.sentTime ? '最近成功正文' : '内容留存' }}：{{ item.contentPath }}
+                  </p>
+                  <p v-if="attemptArchive(item)" class="app-point__path">
+                    本次失败正文：{{ attemptArchive(item) }}
                   </p>
                   <div class="app-point__ops">
-                    <AppButton size="sm" :disabled="busy" @click="onTrigger(item, false)">
+                    <AppButton size="sm" :disabled="busy" @click="onTrigger(item)">
                       手动触发
                     </AppButton>
                     <AppButton
                       v-if="item.status === 'FAILED'"
                       size="sm"
                       :disabled="busy"
-                      @click="onTrigger(item, true)"
+                      @click="onRedeliver(item)"
                     >
-                      补发未送达
+                      重发提醒
                     </AppButton>
                   </div>
                 </div>
@@ -196,6 +199,7 @@ import AppPulseBar from '@/layout/AppPulseBar.vue'
 import AppTopBar from '@/layout/AppTopBar.vue'
 import MessageHost from '@/ui/MessageHost.vue'
 import { ElMessage } from '@/ui/message'
+import { resend as resendMail } from '@/api/mailController'
 import {
   catchUp,
   overview as taskOverview,
@@ -414,9 +418,8 @@ function onDateChange(value: string): void {
  * 手动触发某个时点
  *
  * @param item   时点
- * @param resend 是否携带未送达补发
  */
-async function onTrigger(item: API.TaskPointStatusVO, resend: boolean): Promise<void> {
+async function onTrigger(item: API.TaskPointStatusVO): Promise<void> {
   if (!item.point) {
     return
   }
@@ -425,7 +428,6 @@ async function onTrigger(item: API.TaskPointStatusVO, resend: boolean): Promise<
     const result = await trigger({
       point: item.point,
       tradeDate: queryDate.value,
-      resend,
     })
     const outcome = result.data ?? {}
     if (outcome.success === false) {
@@ -437,6 +439,35 @@ async function onTrigger(item: API.TaskPointStatusVO, resend: boolean): Promise<
   } catch {
     // request 层已弹出原因
   } finally {
+    busy.value = false
+  }
+}
+
+/** 从仍在生成接口演进期的状态对象中读取单独留存的失败正文 */
+function attemptArchive(item: API.TaskPointStatusVO): string | undefined {
+  if (
+    item.status === 'FAILED' &&
+    'lastAttemptContentPath' in item &&
+    typeof item.lastAttemptContentPath === 'string' &&
+    item.lastAttemptContentPath !== item.contentPath
+  ) {
+    return item.lastAttemptContentPath
+  }
+}
+
+/** 使用明确重发接口投递已归档或固定批次的提醒 */
+async function onRedeliver(item: API.TaskPointStatusVO): Promise<void> {
+  if (!item.point) {
+    return
+  }
+  busy.value = true
+  try {
+    const result = await resendMail({ point: item.point, tradeDate: queryDate.value })
+    ElMessage.success(result.data ?? '已重发提醒')
+  } catch {
+    // 请求层已展示投递失败原因
+  } finally {
+    await load()
     busy.value = false
   }
 }

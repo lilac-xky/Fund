@@ -207,6 +207,32 @@ class ReviewReportTest {
     }
 
     /**
+     * 同日期与品种但属于其他批次的快照不能给误差 CSV 补区间
+     */
+    @Test
+    void errorHistoryRejectsWrongBatchSnapshot() throws IOException {
+        stubTwoRows();
+        EstimateErrorVO error = new EstimateErrorVO();
+        error.setTradeDate(TRADE_DATE);
+        error.setVarietyKey("ETF:510300");
+        error.setEstimateSource("FORMAL_BATCH");
+        error.setBatchId(123L);
+        error.setSnapshotId(456L);
+        when(estimateErrorService.listEstimateError(any(EstimateErrorQueryRequest.class))).thenReturn(List.of(error));
+        EstimateSnapshotVO mismatched = snapshot("ETF:510300", new BigDecimal("-9.40"),
+                new BigDecimal("-7.30"), EstimateBranch.BOND_PROXY);
+        mismatched.setId(456L);
+        mismatched.setBatchId(789L);
+        when(estimateSnapshotService.listByRange(any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of(mismatched));
+
+        service.exportErrorHistory(TRADE_DATE.minusDays(7), TRADE_DATE);
+        String csv = Files.readString(Path.of(lastErrorHistoryFile()), StandardCharsets.UTF_8);
+
+        assertThat(csv).contains("FORMAL_BATCH,123").doesNotContain("-9.4", "-7.3");
+    }
+
+    /**
      * 起始日晚于截止日必须报参数错误，不能默默导出一个空区间
      */
     @Test

@@ -92,5 +92,11 @@ public class EstimateErrorSaveRequest implements Serializable {
      */
     private String estimateSource;
 
+    /** 校准使用的正式批次主键 */
+    private Long batchId;
+
+    /** 校准使用的预估留存主键 */
+    private Long snapshotId;
+
     private static final long serialVersionUID = 1L;
 }

@@ -3,6 +3,8 @@ package com.lilac.mail;
 import com.lilac.adapter.probe.SourceEventRecorder;
 import com.lilac.domain.vo.CalibrationResultVO;
 import com.lilac.domain.vo.EstimateBatchVO;
+import com.lilac.domain.vo.MailPreviewVO;
+import jakarta.annotation.Resource;
 import com.lilac.enums.SendPoint;
 import com.lilac.task.ReminderDeliveryException;
 import com.lilac.task.ReminderMailPort;
@@ -35,6 +37,9 @@ public class ReminderMailService implements ReminderMailPort {
     private final MailArchive archive;
 
     private final SourceEventRecorder sourceEventRecorder;
+
+    @Resource
+    private HistoricalMail historicalMail;
 
     /**
      * 注入邮件链路的全部环节，任何一个环节失败都按发送失败处理
@@ -73,18 +78,51 @@ public class ReminderMailService implements ReminderMailPort {
     @Override
     public String send(SendPoint point, LocalDate tradeDate, EstimateBatchVO estimate,
                        CalibrationResultVO calibration, boolean resend) {
+        assertMailEnabled();
+        MailContent content = contentBuilder.build(point, tradeDate, estimate, calibration);
+        List<MailArchive.Pending> pending = pendingFor(tradeDate, resend);
+        return deliver(point, tradeDate, renderer.subject(content, !pending.isEmpty()),
+                renderer.html(content), renderer.text(content), pending);
+    }
+
+    /**
+     * 投递与历史预览共用的归档或固定留存正文
+     */
+    @Override
+    public String sendHistorical(SendPoint point, LocalDate tradeDate, boolean resend) {
+        assertMailEnabled();
+        MailPreviewVO body = historicalMail.resolve(point, tradeDate);
+        List<MailArchive.Pending> pending = pendingFor(tradeDate, resend);
+        String subject = body.getSubject();
+        if (!pending.isEmpty() && !subject.startsWith("【补发】")) {
+            subject = "【补发】" + subject;
+        }
+        return deliver(point, tradeDate, subject, body.getHtml(), body.getText(), pending);
+    }
+
+    /**
+     * 在产出正文前检查投递开关
+     */
+    private void assertMailEnabled() {
         if (!mailProperties.isEnabled()) {
             throw new ReminderDeliveryException("邮件开关已关闭（fund.mail.enabled=false）", null);
         }
+    }
+
+    /**
+     * 取本次应附带的未送达摘要
+     */
+    private List<MailArchive.Pending> pendingFor(LocalDate tradeDate, boolean resend) {
+        return resend ? archive.pendingResend(tradeDate, RESEND_LIMIT) : List.of();
+    }
+
+    /**
+     * 发送已组装的正文并留存成功或失败归档
+     */
+    private String deliver(SendPoint point, LocalDate tradeDate, String subject, String html,
+                           String text, List<MailArchive.Pending> pending) {
         SmtpSettingsResolver.SmtpSettings settings = settingsResolver.resolve();
-        MailContent content = contentBuilder.build(point, tradeDate, estimate, calibration);
-        List<MailArchive.Pending> pending = resend ? archive.pendingResend(tradeDate, RESEND_LIMIT) : List.of();
-        // 只有真的带上了未送达内容才自称补发，否则主题会出现没有实际补发内容的「【补发】」
-        boolean withResend = !pending.isEmpty();
-        String subject = renderer.subject(content, withResend);
-        String html = renderer.html(content);
-        String text = renderer.text(content);
-        if (withResend) {
+        if (!pending.isEmpty()) {
             List<String> summaries = pending.stream().map(MailArchive.Pending::getSummary).toList();
             text = text + System.lineSeparator() + resendText(summaries);
             html = html.replace("</div></body></html>", resendHtml(summaries) + "</div></body></html>");

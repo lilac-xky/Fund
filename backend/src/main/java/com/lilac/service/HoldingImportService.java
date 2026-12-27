@@ -4,7 +4,7 @@ import com.lilac.domain.dto.holding.HoldingImportRequest;
 import com.lilac.domain.vo.HoldingImportResultVO;
 
 /**
- * 账单批量导入业务接口，整批在一个事务内按成交日回放
+ * 账单批量导入业务接口，按交易关联分组后在各组事务内回放
  */
 public interface HoldingImportService {
 

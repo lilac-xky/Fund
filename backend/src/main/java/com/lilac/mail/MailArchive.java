@@ -5,6 +5,7 @@ import com.lilac.domain.vo.MailArchiveVO;
 import com.lilac.enums.SendPoint;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import lombok.Data;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -26,7 +27,7 @@ import java.util.Locale;
 @Component
 public class MailArchive {
 
-    private static final DateTimeFormatter FILE_STAMP = DateTimeFormatter.ofPattern("HHmmss");
+    private static final DateTimeFormatter FILE_STAMP = DateTimeFormatter.ofPattern("HHmmssSSS");
     private static final DateTimeFormatter META_STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     /**
@@ -74,6 +75,117 @@ public class MailArchive {
             log.warn("邮件内容留存失败 {} {} {}：{}", tradeDate, point, tag, e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 读取指定交易日与时点的原归档正文，优先成功件，其次失败留存
+     *
+     * @param tradeDate 交易日
+     * @param point     时点
+     * @return 原归档，不存在返回 null
+     */
+    public Archived readLatest(LocalDate tradeDate, SendPoint point) {
+        String prefix = tradeDate + "-" + point.name().toLowerCase(Locale.ROOT) + "-";
+        try {
+            Path dir = mailDir();
+            if (!Files.isDirectory(dir)) {
+                return null;
+            }
+            List<Path> files;
+            try (var stream = Files.list(dir)) {
+                files = stream.filter(Files::isRegularFile)
+                        .filter(path -> path.getFileName().toString().startsWith(prefix))
+                        .sorted(Comparator.comparing((Path path) -> !path.getFileName().toString().contains("-sent-"))
+                                .thenComparing(path -> path.getFileName().toString(), Comparator.reverseOrder()))
+                        .toList();
+            }
+            for (Path file : files) {
+                Archived archived = parseArchived(file);
+                if (archived != null) {
+                    return archived;
+                }
+            }
+            return null;
+        } catch (IOException | RuntimeException e) {
+            log.warn("读取历史邮件归档失败 {} {}：{}", tradeDate, point, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 读取正式批次记录的归档，要求路径、交易日与时点吻合
+     */
+    public Archived readBound(LocalDate tradeDate, SendPoint point, String relativePath) {
+        if (relativePath == null || relativePath.isBlank()) {
+            return null;
+        }
+        try {
+            Path file = dataRootResolver.root().resolve(relativePath).normalize();
+            String prefix = tradeDate + "-" + point.name().toLowerCase(Locale.ROOT) + "-sent-";
+            if (!mailDir().normalize().equals(file.getParent()) || !Files.isRegularFile(file)
+                    || !file.getFileName().toString().startsWith(prefix)) {
+                return null;
+            }
+            return parseArchived(file);
+        } catch (IOException | RuntimeException e) {
+            log.warn("读取正式批次绑定的邮件归档失败 {} {}", tradeDate, point, e);
+            return null;
+        }
+    }
+
+    /**
+     * 解析单份留存的邮件主题与正文
+     */
+    private Archived parseArchived(Path file) throws IOException {
+        String raw = Files.readString(file, StandardCharsets.UTF_8);
+        String textMarker = "---- 纯文本正文 ----";
+        String htmlMarker = "---- HTML 正文 ----";
+        int textAt = raw.indexOf(textMarker);
+        int htmlAt = raw.indexOf(htmlMarker);
+        if (textAt < 0 || htmlAt < 0 || htmlAt < textAt) {
+            return null;
+        }
+        Archived archived = new Archived();
+        String meta = raw.substring(0, textAt);
+        String subjectPrefix = "主题：";
+        int subjectAt = meta.indexOf(subjectPrefix);
+        if (subjectAt >= 0) {
+            int end = meta.indexOf('\n', subjectAt);
+            String line = end < 0 ? meta.substring(subjectAt + subjectPrefix.length())
+                    : meta.substring(subjectAt + subjectPrefix.length(), end);
+            archived.setSubject(line.trim());
+        }
+        archived.setText(raw.substring(textAt + textMarker.length(), htmlAt).strip());
+        archived.setHtml(raw.substring(htmlAt + htmlMarker.length()).strip());
+        archived.setPath(relativeOf(file));
+        return archived;
+    }
+
+    /**
+     * 历史邮件原归档正文
+     */
+    @Data
+    public static class Archived {
+
+        /**
+         * 主题
+         */
+        private String subject;
+
+        /**
+         * HTML 正文
+         */
+        private String html;
+
+        /**
+         * 纯文本正文
+         */
+        private String text;
+
+        /**
+         * 原归档相对路径
+         */
+        private String path;
     }
 
     /**

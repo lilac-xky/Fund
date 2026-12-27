@@ -24,13 +24,17 @@ public class TradingCalendar {
 
     private final TaskProperties taskProperties;
 
+    private final TradingDayCalendar tradingDayCalendar;
+
     /**
      * 注入调度配置，计划表每次现算，改配置后重启即生效
      *
      * @param taskProperties 调度配置
+     * @param tradingDayCalendar 共享交易日历
      */
-    public TradingCalendar(TaskProperties taskProperties) {
+    public TradingCalendar(TaskProperties taskProperties, TradingDayCalendar tradingDayCalendar) {
         this.taskProperties = taskProperties;
+        this.tradingDayCalendar = tradingDayCalendar;
     }
 
     /**
@@ -110,13 +114,7 @@ public class TradingCalendar {
      * @return 交易日返回 true
      */
     public boolean isTradingDay(LocalDate date) {
-        if (date == null) {
-            return false;
-        }
-        return switch (date.getDayOfWeek()) {
-            case SATURDAY, SUNDAY -> false;
-            default -> !isHoliday(date);
-        };
+        return tradingDayCalendar.isTradingDay(date);
     }
 
     /**
@@ -126,12 +124,7 @@ public class TradingCalendar {
      * @return 节假日返回 true
      */
     public boolean isHoliday(LocalDate date) {
-        if (date == null || taskProperties.getHolidays() == null) {
-            return false;
-        }
-        String target = date.toString();
-        return taskProperties.getHolidays().stream()
-                .anyMatch(item -> item != null && target.equals(item.trim()));
+        return tradingDayCalendar.isHoliday(date);
     }
 
     /**

@@ -18,6 +18,7 @@ import com.lilac.domain.vo.FundCatalogStatusVO;
 import com.lilac.domain.vo.FundCatalogSyncVO;
 import com.lilac.domain.vo.FundDisambiguateVO;
 import com.lilac.domain.vo.VarietyVO;
+import com.lilac.engine.EstimateCacheInvalidator;
 import com.lilac.enums.FundCategory;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.enums.VarietyType;
@@ -77,6 +78,9 @@ public class FundDisambiguateServiceImpl implements FundDisambiguateService {
 
     @Resource
     private FundSnapshotService fundSnapshotService;
+
+    @Resource
+    private EstimateCacheInvalidator estimateCacheInvalidator;
 
     /**
      * 按 6 位代码返回候选列表与身份回显
@@ -188,6 +192,7 @@ public class FundDisambiguateServiceImpl implements FundDisambiguateService {
         saveRequest.setTrackIndexCode(trackIndexCode);
         saveRequest.setConfirmed(Boolean.TRUE);
         saveVariety(saveRequest);
+        estimateCacheInvalidator.invalidateAfterCommit();
         // 注册完立刻拉一遍净值：账单导入按金额折算份额依赖它，
         // 不拉的话新确认的基金在净值库里是空的，第一笔导入必然失败
         warmUpNetWorth(code);

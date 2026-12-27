@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS holding_change (
     holdingId   BIGINT                  DEFAULT NULL COMMENT '买入对应的持仓批次主键，供更正与撤销定位；卖出与历史行为空',
     beforeShares DECIMAL(20, 4)         DEFAULT NULL COMMENT '卖出发生前的合计份额，供更正卖出时核对；买入行为空',
     tradeNo     VARCHAR(64)             DEFAULT NULL COMMENT '来源渠道的交易号，账单导入时写入，用于跨次导入去重；手工录入为空',
+    recordType  VARCHAR(16)             DEFAULT NULL COMMENT '记录用途 TRADE / CORRECTION / REVOCATION；旧记录为空由后端兼容分类',
+    sourceType  VARCHAR(24)             DEFAULT NULL COMMENT '来源渠道 MANUAL / ALIPAY_IMPORT / SYSTEM；旧记录为空',
+    relatedChangeId BIGINT              DEFAULT NULL COMMENT '审计说明指向的原始留痕主键',
+    replayOrder BIGINT                  DEFAULT NULL COMMENT '回放稳定排序键，等价账单替换沿用原买入实际排序键；为空按默认规则推算',
     createTime  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updateTime  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -88,7 +92,9 @@ CREATE TABLE IF NOT EXISTS estimate_error (
     holdingCutoffDate     DATE                    DEFAULT NULL COMMENT '当时持仓截止日',
     holdingDisclosureDate DATE                    DEFAULT NULL COMMENT '当时持仓披露日',
     outputTier            VARCHAR(4)              DEFAULT NULL COMMENT '当时输出档位 A / B / C',
-    estimateSource        VARCHAR(16)             DEFAULT NULL COMMENT '预估来源 SNAPSHOT / RECOMPUTED',
+    estimateSource        VARCHAR(16)             DEFAULT NULL COMMENT '校准采用的预估来源',
+    batchId               BIGINT                  DEFAULT NULL COMMENT '校准使用的正式批次主键',
+    snapshotId            BIGINT                  DEFAULT NULL COMMENT '校准使用的预估留存主键',
     createTime            DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updateTime            DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -119,7 +125,9 @@ CREATE TABLE IF NOT EXISTS estimate_snapshot (
     rho                   DECIMAL(12, 6)          DEFAULT NULL COMMENT '当时黄金 AR(1) 系数',
     residualP90           DECIMAL(12, 6)          DEFAULT NULL COMMENT '当时黄金残差 P90，百分点',
     quoteDate             DATE                    DEFAULT NULL COMMENT '当时行情数据日期',
+    quoteDateSource       VARCHAR(48)             DEFAULT NULL COMMENT '行情日期来源；旧版未知为空',
     dataCutoffDate        DATE                    DEFAULT NULL COMMENT '当时数据截止日期',
+    batchId               BIGINT                  DEFAULT NULL COMMENT '所属正式预估批次，旧版留存为空',
     createTime            DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updateTime            DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -127,6 +135,24 @@ CREATE TABLE IF NOT EXISTS estimate_snapshot (
     KEY idxSnapshotTradeDate (tradeDate)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='当日预估留存，供晚间校准与误差追溯，不可从上游重建';
+
+CREATE TABLE IF NOT EXISTS estimate_formal_batch (
+    id             BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键，应用侧雪花生成，未提供时由数据库自增',
+    tradeDate      DATE         NOT NULL COMMENT '正式预估所属交易日',
+    computedAt     DATETIME     NOT NULL COMMENT '本次正式预估实际计算时间',
+    dataDate       DATE                  DEFAULT NULL COMMENT '本次预估采用的行情日期',
+    afterClose     TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否收盘后补算',
+    resultJson     LONGTEXT     NOT NULL COMMENT '正式批次完整预估结果，供发信与重试复用同一批数字',
+    sendStatus     VARCHAR(16)  NOT NULL DEFAULT 'PENDING' COMMENT '发送状态 PENDING / SENT / RESENT / FAILED',
+    attemptCount   INT          NOT NULL DEFAULT 0 COMMENT '发送尝试次数',
+    sentAt         DATETIME              DEFAULT NULL COMMENT '最近一次发送成功时间',
+    contentPath    VARCHAR(512)          DEFAULT NULL COMMENT '最近一次成功发送的正文留存路径',
+    createTime     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updateTime     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY ukFormalBatchTradeDate (tradeDate)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='收盘前正式预估批次，固定邮件与晚间校准共用的同一批结果';
 
 CREATE TABLE IF NOT EXISTS estimate_gold_beta (
     id          BIGINT         NOT NULL AUTO_INCREMENT COMMENT '主键，应用侧雪花生成，未提供时由数据库自增',
@@ -153,7 +179,10 @@ CREATE TABLE IF NOT EXISTS send_record (
     status      VARCHAR(16)  NOT NULL DEFAULT 'PENDING' COMMENT '发送状态 PENDING / SENT / FAILED / RESENT',
     sentTime    DATETIME              DEFAULT NULL COMMENT '实际发送时间',
     failReason  VARCHAR(512)          DEFAULT NULL COMMENT '失败原因',
-    contentPath VARCHAR(255)          DEFAULT NULL COMMENT '邮件内容留存路径，相对 data 目录',
+    contentPath VARCHAR(255)          DEFAULT NULL COMMENT '邮件正文路径，曾投递成功时保留最近成功正文',
+    lastAttemptContentPath VARCHAR(255) DEFAULT NULL COMMENT '最近一次投递尝试的正文路径',
+    everSucceeded TINYINT(1) NOT NULL DEFAULT 0 COMMENT '该时点是否曾至少成功投递一次',
+    attemptCount INT         NOT NULL DEFAULT 0 COMMENT '投递尝试次数',
     createTime  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updateTime  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),

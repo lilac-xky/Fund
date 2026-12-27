@@ -180,6 +180,83 @@ public class AlipayImportRow {
     private BigDecimal manualAmount;
 
     /**
+     * 可明确选择替换的手工流水候选，旧请求不能据此自动删除
+     */
+    private List<ManualReplaceCandidate> manualReplaceCandidates;
+
+    /**
+     * 手工流水对应关系存在歧义时的说明，需使用者明确选择
+     */
+    private String manualMatchReason;
+
+    /**
+     * 一条待核对的手工流水候选
+     */
+    @Data
+    public static class ManualReplaceCandidate {
+
+        /**
+         * 手工流水主键
+         */
+        private String id;
+
+        /** 原手工流水的预览版本 */
+        private String revision;
+
+        /**
+         * 买入或卖出
+         */
+        private String changeType;
+
+        /**
+         * 业务日期
+         */
+        private LocalDate openDate;
+
+        /**
+         * 当时金额，元
+         */
+        private BigDecimal amount;
+
+        /**
+         * 选择替换后的预计变化说明
+         */
+        private String impact;
+
+        /**
+         * 可能与该手工流水对应的全部账单交易号
+         */
+        private List<String> tradeNos = new ArrayList<>();
+
+        /**
+         * 可整体确认的候选方案，单笔方案只含一项交易号，汇总方案含完整明细
+         */
+        private List<ManualCandidateSet> candidateSets = new ArrayList<>();
+
+        /**
+         * 是否存在多个或共享候选，需要使用者明确选择
+         */
+        private Boolean ambiguous;
+
+        /**
+         * 歧义或选择说明，直接展示给使用者
+         */
+        private String reason;
+    }
+
+    /**
+     * 一组可整体确认的候选账单交易号
+     */
+    @Data
+    public static class ManualCandidateSet {
+
+        /**
+         * 同组账单的交易号
+         */
+        private List<String> tradeNos = new ArrayList<>();
+    }
+
+    /**
      * 候选基金
      */
     @Data

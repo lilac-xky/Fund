@@ -71,5 +71,11 @@ public class ReportRowVO implements Serializable {
      */
     private String status;
 
+    /** 校准采用的预估来源 */
+    private String estimateSource;
+
+    /** 校准使用的正式批次主键 */
+    private Long batchId;
+
     private static final long serialVersionUID = 1L;
 }

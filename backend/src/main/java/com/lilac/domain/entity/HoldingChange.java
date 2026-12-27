@@ -1,6 +1,8 @@
 package com.lilac.domain.entity;
 
 import com.lilac.enums.HoldingChangeType;
+import com.lilac.enums.HoldingRecordType;
+import com.lilac.enums.HoldingSourceType;
 import com.mybatisflex.annotation.Table;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -65,4 +67,24 @@ public class HoldingChange extends BaseEntity {
      * 来源渠道的交易号，账单导入时写入，用于跨次导入去重；手工录入为空
      */
     private String tradeNo;
+
+    /**
+     * 记录用途：真实交易、审计更正、撤销说明；旧记录为空
+     */
+    private HoldingRecordType recordType;
+
+    /**
+     * 来源渠道：手工、支付宝导入、系统生成；旧记录为空
+     */
+    private HoldingSourceType sourceType;
+
+    /**
+     * 审计说明指向的原始留痕主键
+     */
+    private Long relatedChangeId;
+
+    /**
+     * 回放的稳定排序键，等价账单替换沿用原买入实际使用的排序键；为空按默认规则推算
+     */
+    private Long replayOrder;
 }

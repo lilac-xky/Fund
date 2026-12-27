@@ -109,6 +109,11 @@ public class EstimateOutcome {
     private LocalDate quoteDate;
 
     /**
+     * 行情日期来源，债券分支用于区分实际代理行情与净值日回退
+     */
+    private String quoteDateSource;
+
+    /**
      * 行情是否交易日内的实时数据
      */
     private Boolean realtime;

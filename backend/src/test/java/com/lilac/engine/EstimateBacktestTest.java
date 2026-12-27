@@ -12,6 +12,7 @@ import com.lilac.domain.vo.VarietyVO;
 import com.lilac.enums.FundCategory;
 import com.lilac.enums.VarietyType;
 import com.lilac.service.FundNetWorthService;
+import com.lilac.service.FundCatalogService;
 import com.lilac.service.VarietyService;
 import com.lilac.service.impl.EstimateBacktestServiceImpl;
 import com.lilac.setting.SettingOverrideResolver;
@@ -43,6 +44,7 @@ class EstimateBacktestTest {
     private MarketQuoteAdapter marketQuoteAdapter;
     private VarietyService varietyService;
     private EstimateThresholds thresholds;
+    private FundCatalogService fundCatalogService;
 
     /**
      * 装配回测服务，数据源全部打桩
@@ -54,7 +56,10 @@ class EstimateBacktestTest {
         marketQuoteAdapter = Mockito.mock(MarketQuoteAdapter.class);
         varietyService = Mockito.mock(VarietyService.class);
         thresholds = new EstimateThresholds();
+        fundCatalogService = Mockito.mock(FundCatalogService.class);
         ReflectionTestUtils.setField(service, "varietyService", varietyService);
+        ReflectionTestUtils.setField(service, "fundCatalogService", fundCatalogService);
+        ReflectionTestUtils.setField(service, "branchResolver", new EstimateBranchResolver());
         ReflectionTestUtils.setField(service, "fundNetWorthService", fundNetWorthService);
         ReflectionTestUtils.setField(service, "marketQuoteAdapter", marketQuoteAdapter);
         ReflectionTestUtils.setField(service, "benchmarkResolver", new BenchmarkResolver(thresholds));
@@ -172,6 +177,29 @@ class EstimateBacktestTest {
 
         assertThat(result.getItems()).isEmpty();
         assertThat(result.getNotes()).anyMatch(note -> note.contains("混合型"));
+    }
+
+    /**
+     * 持仓加权没有历史持仓可重放时按代理指数近似，并在说明和逐条分支标签中标注
+     */
+    @Test
+    @DisplayName("持仓加权回测明确标注代理近似")
+    void stockWeightedApproximationIsLabeled() {
+        stubBondFund();
+        VarietyVO stock = varietyOf("OF:004156", "004156", "测试主动股票基金", FundCategory.STOCK);
+        stock.setTrackIndexCode("000300");
+        when(varietyService.listVariety(any())).thenReturn(List.of(stock));
+        com.lilac.domain.entity.FundCatalog catalog = new com.lilac.domain.entity.FundCatalog();
+        catalog.setFundCode("004156");
+        catalog.setFundType("股票型");
+        when(fundCatalogService.findByCode("004156")).thenReturn(catalog);
+
+        BacktestResultVO result = service.run(requestOf("2026-06-01", "2026-08-01"));
+
+        assertThat(result.getItems()).isNotEmpty();
+        assertThat(result.getNotes()).anyMatch(note -> note.contains("代理指数近似"));
+        assertThat(result.getItems()).allMatch(item -> item.getBranchLabel().contains("代理近似"));
+        assertThat(result.getParams().getBondWindow()).isPositive();
     }
 
     /**

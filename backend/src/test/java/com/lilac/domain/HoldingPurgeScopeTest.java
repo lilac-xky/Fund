@@ -22,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -48,6 +49,9 @@ class HoldingPurgeScopeTest {
 
     @Autowired
     private HoldingChangeMapper holdingChangeMapper;
+
+    @Autowired
+    private com.lilac.service.support.HoldingImportManualPurger manualPurger;
 
     /**
      * 准备品种
@@ -101,6 +105,14 @@ class HoldingPurgeScopeTest {
         HoldingImportRequest request = new HoldingImportRequest();
         request.setRows(List.of(bill));
         request.setReplaceManual(Boolean.TRUE);
+        Long aggregateId = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                        .eq(HoldingChange::getVarietyKey, KEY)
+                        .eq(HoldingChange::getChangeType, HoldingChangeType.BUY))
+                .stream().filter(row -> row.getNote() == null).map(HoldingChange::getId)
+                .findFirst().orElseThrow();
+        request.setReplaceChangeIds(List.of(aggregateId));
+        request.setReplaceChangeRevisions(Map.of(aggregateId.toString(),
+                manualPurger.revisionOf(holdingChangeMapper.selectOneById(aggregateId))));
         holdingImportService.importBatch(request);
 
         List<HoldingChange> rows = holdingChangeMapper.selectListByQuery(QueryWrapper.create()
@@ -117,10 +129,10 @@ class HoldingPurgeScopeTest {
     }
 
     /**
-     * 金额对不上的手工笔一律不动
+     * 金额不同的独立手工笔保留，账单按自身金额入账
      */
     @Test
-    @DisplayName("金额对不上的手工笔不被清除")
+    @DisplayName("金额不同的手工笔与账单分别入账")
     void keepsManualRowsWithDifferentAmount() {
         HoldingBuyRequest other = new HoldingBuyRequest();
         other.setVarietyKey(KEY);
@@ -140,10 +152,12 @@ class HoldingPurgeScopeTest {
         HoldingImportRequest request = new HoldingImportRequest();
         request.setRows(List.of(bill));
         request.setReplaceManual(Boolean.TRUE);
-        holdingImportService.importBatch(request);
+        var result = holdingImportService.importBatch(request);
 
-        // 手工那笔 30 元保留，加上导入的 14.75
+        assertThat(result.getImportedCount()).isEqualTo(1);
         assertThat(totalShares()).isEqualByComparingTo("24.75");
+        assertThat(holdingChangeMapper.selectListByQuery(QueryWrapper.create()
+                .eq(HoldingChange::getVarietyKey, KEY))).hasSize(2);
     }
 
     /**

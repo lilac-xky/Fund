@@ -78,5 +78,15 @@ public class EstimateBatchVO implements Serializable {
      */
     private String notice;
 
+    /**
+     * 正式批次是否盘后补算
+     */
+    private Boolean afterClose;
+
+    /**
+     * 正式批次实际计算时间
+     */
+    private java.time.LocalDateTime computedAt;
+
     private static final long serialVersionUID = 1L;
 }

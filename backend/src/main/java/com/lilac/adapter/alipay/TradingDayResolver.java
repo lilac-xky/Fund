@@ -1,8 +1,10 @@
 package com.lilac.adapter.alipay;
 
 import com.lilac.config.TaskProperties;
+import com.lilac.config.FundClock;
 import com.lilac.domain.entity.FundNetWorth;
 import com.lilac.mapper.FundNetWorthMapper;
+import com.lilac.task.TradingDayCalendar;
 import com.mybatisflex.core.query.QueryWrapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -45,6 +47,12 @@ public class TradingDayResolver {
 
     @Resource
     private TaskProperties taskProperties;
+
+    @Resource
+    private TradingDayCalendar tradingDayCalendar;
+
+    @Resource
+    private FundClock fundClock;
 
     private volatile Set<LocalDate> cachedDays = Set.of();
 
@@ -147,13 +155,9 @@ public class TradingDayResolver {
      * @return 交易日返回 true
      */
     private boolean fallbackIsTradingDay(LocalDate date) {
-        if (date.getDayOfWeek() == java.time.DayOfWeek.SATURDAY
-                || date.getDayOfWeek() == java.time.DayOfWeek.SUNDAY) {
-            return false;
-        }
-        return taskProperties == null || taskProperties.getHolidays() == null
-                || taskProperties.getHolidays().stream()
-                .noneMatch(item -> item != null && date.toString().equals(item.trim()));
+        TradingDayCalendar calendar = tradingDayCalendar == null
+                ? new TradingDayCalendar(taskProperties) : tradingDayCalendar;
+        return calendar.isTradingDay(date);
     }
 
     /**
@@ -162,7 +166,7 @@ public class TradingDayResolver {
      * @return 判定函数
      */
     private Predicate<LocalDate> tradingDaySet() {
-        Instant now = Instant.now();
+        Instant now = fundClock == null ? Instant.now() : fundClock.instant();
         if (cachedDays.isEmpty() || Duration.between(cachedAt, now).compareTo(CACHE_TTL) >= 0) {
             Set<LocalDate> days = loadTradingDays();
             if (!days.isEmpty()) {

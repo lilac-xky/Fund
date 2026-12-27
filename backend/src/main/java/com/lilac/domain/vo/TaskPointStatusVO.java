@@ -54,6 +54,9 @@ public class TaskPointStatusVO implements Serializable {
      */
     private String contentPath;
 
+    /** 最近一次发送尝试的正文留存路径 */
+    private String lastAttemptContentPath;
+
     /**
      * 是否已过应发时刻仍未成功
      */

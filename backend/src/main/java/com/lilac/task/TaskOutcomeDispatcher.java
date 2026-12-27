@@ -4,8 +4,10 @@ import com.lilac.domain.dto.estimate.CalibrationRequest;
 import com.lilac.domain.dto.estimate.EstimateBatchRequest;
 import com.lilac.domain.vo.CalibrationResultVO;
 import com.lilac.domain.vo.EstimateBatchVO;
+import com.lilac.domain.vo.EstimateFormalBatchVO;
 import com.lilac.enums.SendPoint;
 import com.lilac.service.EstimateCalibrationService;
+import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.EstimateService;
 import com.lilac.task.model.PointOutcome;
 import lombok.extern.slf4j.Slf4j;
@@ -25,6 +27,8 @@ public class TaskOutcomeDispatcher {
 
     private final EstimateCalibrationService estimateCalibrationService;
 
+    private final EstimateFormalBatchService estimateFormalBatchService;
+
     private final ObjectProvider<ReminderMailPort> reminderMailPorts;
 
     /**
@@ -32,13 +36,16 @@ public class TaskOutcomeDispatcher {
      *
      * @param estimateService            预估业务
      * @param estimateCalibrationService 晚间校准业务
+     * @param estimateFormalBatchService 收盘前正式批次业务
      * @param reminderMailPorts          时点提醒邮件出口，可能尚未接入
      */
     public TaskOutcomeDispatcher(EstimateService estimateService,
                                  EstimateCalibrationService estimateCalibrationService,
+                                 EstimateFormalBatchService estimateFormalBatchService,
                                  ObjectProvider<ReminderMailPort> reminderMailPorts) {
         this.estimateService = estimateService;
         this.estimateCalibrationService = estimateCalibrationService;
+        this.estimateFormalBatchService = estimateFormalBatchService;
         this.reminderMailPorts = reminderMailPorts;
     }
 
@@ -51,21 +58,87 @@ public class TaskOutcomeDispatcher {
      * @return 产出结果
      */
     public PointOutcome dispatch(SendPoint point, LocalDate tradeDate, boolean resend) {
+        return dispatch(point, tradeDate, resend, false);
+    }
+
+    /**
+     * 使用指定交易日的历史正文发送或重发提醒
+     */
+    public PointOutcome dispatchHistorical(SendPoint point, LocalDate tradeDate, boolean resend) {
+        return dispatch(point, tradeDate, resend, true);
+    }
+
+    /**
+     * 分派当日计算或历史投递并统一记录批次及执行结果
+     */
+    private PointOutcome dispatch(SendPoint point, LocalDate tradeDate, boolean resend, boolean historical) {
+        EstimateFormalBatchVO formalBatch = null;
         try {
-            return switch (point) {
+            if (point == SendPoint.PRE_CLOSE) {
+                formalBatch = historical ? estimateFormalBatchService.find(tradeDate) : prepareFormal(tradeDate);
+                if (historical && (formalBatch == null || formalBatch.getEstimate() == null)) {
+                    return PointOutcome.fail("该交易日的正式批次固定结果缺失，无法重发");
+                }
+            }
+            PointOutcome outcome = historical ? sendHistorical(point, tradeDate, resend) : switch (point) {
                 case MORNING -> morning(tradeDate, resend);
                 case NOON -> noon(tradeDate, resend);
-                case PRE_CLOSE -> preClose(tradeDate, resend);
+                case PRE_CLOSE -> fromEstimate(SendPoint.PRE_CLOSE, tradeDate,
+                        formalBatch == null ? null : formalBatch.getEstimate(), resend);
                 case EVENING -> evening(tradeDate, resend);
             };
+            if (point == SendPoint.PRE_CLOSE && formalBatch == null) {
+                outcome.setGapNotice(Boolean.TRUE);
+            }
+            if (formalBatch != null) {
+                outcome.setFormalBatchId(java.util.Objects.toString(formalBatch.getId(), null));
+            }
+            return outcome;
         } catch (ReminderDeliveryException e) {
             // 发送失败时把留存路径一并带出，页面上才能告诉使用者「失败了，内容在哪」
             PointOutcome outcome = PointOutcome.fail(e.getMessage());
             outcome.setContentPath(e.getContentPath());
+            if (formalBatch != null) {
+                outcome.setFormalBatchId(java.util.Objects.toString(formalBatch.getId(), null));
+            }
             return outcome;
         } catch (RuntimeException e) {
             log.error("时点产出失败 {}", point, e);
-            return PointOutcome.fail(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            PointOutcome outcome = PointOutcome.fail(
+                    e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            if (formalBatch != null) {
+                outcome.setFormalBatchId(java.util.Objects.toString(formalBatch.getId(), null));
+            }
+            return outcome;
+        }
+    }
+
+    /**
+     * 调用历史邮件出口，跳过实时预估与策略装配
+     */
+    private PointOutcome sendHistorical(SendPoint point, LocalDate tradeDate, boolean resend) {
+        ReminderMailPort port = reminderMailPorts.getIfAvailable();
+        if (port == null) {
+            return PointOutcome.fail("提醒邮件通道未接入");
+        }
+        String contentPath = port.sendHistorical(point, tradeDate, resend);
+        PointOutcome outcome = PointOutcome.ok("已发送 " + tradeDate + " " + point.getLabel() + " 的历史邮件");
+        outcome.setContentPath(contentPath);
+        return outcome;
+    }
+
+    /**
+     * 准备收盘前正式批次，准备失败仍按无法预估发信并明确提示
+     *
+     * @param tradeDate 交易日
+     * @return 正式批次，准备失败返回 null
+     */
+    private EstimateFormalBatchVO prepareFormal(LocalDate tradeDate) {
+        try {
+            return estimateFormalBatchService.prepare(tradeDate);
+        } catch (RuntimeException e) {
+            log.warn("收盘前正式预估准备失败 日期={}：{}", tradeDate, e.getMessage());
+            return null;
         }
     }
 
@@ -93,19 +166,6 @@ public class TaskOutcomeDispatcher {
         EstimateBatchRequest request = new EstimateBatchRequest();
         request.setRefresh(false);
         return fromEstimate(SendPoint.NOON, tradeDate, estimateOf(request), resend);
-    }
-
-    /**
-     * 收盘前算出当日预估后发完整版提醒，含策略、网格、债券、指标与教训
-     *
-     * @param tradeDate 交易日
-     * @param resend    是否补发
-     * @return 产出结果
-     */
-    private PointOutcome preClose(LocalDate tradeDate, boolean resend) {
-        EstimateBatchRequest request = new EstimateBatchRequest();
-        request.setRefresh(false);
-        return fromEstimate(SendPoint.PRE_CLOSE, tradeDate, estimateOf(request), resend);
     }
 
     /**

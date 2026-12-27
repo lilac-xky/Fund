@@ -63,6 +63,8 @@ public class EstimateEngine {
     private final BondBaselineEstimator bondBaselineEstimator;
     private final EstimateThresholds thresholds;
 
+    private final EstimateBranchResolver branchResolver;
+
     /**
      * 债券多代理回归器，为 null 时只走单代理路径
      */
@@ -77,16 +79,19 @@ public class EstimateEngine {
      * @param errorHistoryCalculator  误差统计
      * @param bondBaselineEstimator   债券传导系数估计
      * @param thresholds              阈值配置
+     * @param branchResolver          统一分支判定器
      */
     public EstimateEngine(HoldingWeightCalculator holdingWeightCalculator, TierResolver tierResolver,
                           ConfidenceResolver confidenceResolver, ErrorHistoryCalculator errorHistoryCalculator,
-                          BondBaselineEstimator bondBaselineEstimator, EstimateThresholds thresholds) {
+                          BondBaselineEstimator bondBaselineEstimator, EstimateThresholds thresholds,
+                          EstimateBranchResolver branchResolver) {
         this.holdingWeightCalculator = holdingWeightCalculator;
         this.tierResolver = tierResolver;
         this.confidenceResolver = confidenceResolver;
         this.errorHistoryCalculator = errorHistoryCalculator;
         this.bondBaselineEstimator = bondBaselineEstimator;
         this.thresholds = thresholds;
+        this.branchResolver = branchResolver;
     }
 
     /**
@@ -119,7 +124,8 @@ public class EstimateEngine {
             unavailable(outcome, UNKNOWN_CATEGORY, null);
             return outcome;
         }
-        EstimateBranch branch = resolveBranch(context, category);
+        EstimateBranch branch = branchResolver.resolve(context.getVariety(), context.getProxySymbol(),
+                context.getRawFundType());
         outcome.setBranch(branch);
         switch (branch) {
             case INDEX_ONLY -> estimateByQuote(context, outcome, DISCLAIMER);
@@ -143,36 +149,6 @@ public class EstimateEngine {
     private boolean isLinkFund(EstimateContext context) {
         String name = context.getVariety().getVarietyName();
         return name != null && name.contains(LINK_FUND_KEYWORD);
-    }
-
-    /**
-     * 判断走哪条分支：场内 ETF 与被动指数型指数直取，黄金走 β 分支，债券走代理，其余持仓加权
-     *
-     * @param context  预估输入
-     * @param category 基金类型
-     * @return 分支
-     */
-    private EstimateBranch resolveBranch(EstimateContext context, FundCategory category) {
-        if (category == FundCategory.GOLD) {
-            return EstimateBranch.GOLD_PROXY;
-        }
-        if (category == FundCategory.BOND) {
-            return EstimateBranch.BOND_PROXY;
-        }
-        if (context.getVariety().getVarietyType() == VarietyType.ETF) {
-            return EstimateBranch.INDEX_ONLY;
-        }
-        String rawType = context.getRawFundType() == null ? "" : context.getRawFundType();
-        boolean passive = rawType.startsWith("指数型");
-        // ETF 联接的季报里只有那只 ETF 与现金，个股权重合计不到 1%，持仓加权必然判覆盖率不足
-        boolean linkFund = isLinkFund(context);
-        // 红利按 ISSUE-001 实测用全量持仓加权更稳，但联接基金没有可加权的个股，只能走指数直取
-        boolean dividendByIndex = category == FundCategory.DIVIDEND && linkFund;
-        if (passive && (category != FundCategory.DIVIDEND || dividendByIndex)
-                && context.getProxySymbol() != null) {
-            return EstimateBranch.INDEX_ONLY;
-        }
-        return EstimateBranch.STOCK_WEIGHTED;
     }
 
     /**
@@ -259,12 +235,26 @@ public class EstimateEngine {
             unavailable(outcome, QUOTE_MISSING, context.getProxyUnavailableReason());
             return;
         }
+        if (multiModel != null) {
+            if (context.isMixedBondProxyDates()) {
+                outcome.setQuoteDateSource("BOND_PROXY_MIXED_DATES");
+            } else if (context.getBondProxyQuoteDate() != null) {
+                outcome.setQuoteDateSource("BOND_MULTI_PROXY");
+            } else if (quote != null && quote.getTradeDate() != null) {
+                outcome.setQuoteDateSource("BOND_SINGLE_PROXY_FALLBACK");
+            } else {
+                outcome.setQuoteDateSource("BOND_NAV_DATE_FALLBACK");
+            }
+        } else {
+            outcome.setQuoteDateSource("BOND_SINGLE_PROXY");
+        }
         EstimateHistoryStats stats = stats(context);
         outcome.setTier(tierResolver.resolve(outcome.getCategory(), stats, recentStats(context),
                 context.getPreviousTier(), thresholds));
         outcome.setConfidence(confidenceResolver.resolve(HUNDRED, stats, context.isDegraded(), thresholds));
         // 多代理时每个代理都有当日行情，取其中最新交易日；取不到才退回净值日，绝不用一枚错的口径
-        outcome.setQuoteDate(multiModel == null ? quote.getTradeDate() : latestProxyDate(context, quote));        outcome.setRealtime(multiModel == null ? quote.getRealtime() : Boolean.FALSE);
+        outcome.setQuoteDate(multiModel == null ? quote.getTradeDate() : latestProxyDate(context, quote));
+        outcome.setRealtime(multiModel == null ? quote.getRealtime() : Boolean.FALSE);
         // 债券分支用整只基金作单位，覆盖率按满额给出
         outcome.setCoverage(HUNDRED);
         fillSnapshotDates(context, outcome);

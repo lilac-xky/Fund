@@ -1,6 +1,7 @@
 package com.lilac.task;
 
 import com.lilac.config.TaskProperties;
+import com.lilac.config.FundClock;
 import com.lilac.domain.dto.estimate.EstimateBatchRequest;
 import com.lilac.domain.vo.EstimateBatchVO;
 import com.lilac.service.EstimateService;
@@ -12,7 +13,6 @@ import org.springframework.stereotype.Component;
 import java.time.DayOfWeek;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.time.ZoneId;
 
 /**
  * 盘中预估采样，交易时段内每 5 分钟重算一次整体预估，让行情条的曲线当天就有形状
@@ -35,6 +35,9 @@ public class IntradayTrackSampler {
     @Resource
     private TaskProperties taskProperties;
 
+    @Resource
+    private FundClock fundClock;
+
     /**
      * 交易时段内每 5 分钟重算一次预估并记一个采样点，只在曲线需要时工作
      */
@@ -43,7 +46,7 @@ public class IntradayTrackSampler {
         if (!taskProperties.isEnabled()) {
             return;
         }
-        LocalDateTime now = LocalDateTime.now(ZoneId.of(taskProperties.getZone()));
+        LocalDateTime now = fundClock.now();
         if (!inTradingWindow(now) || !tradingCalendar.isTradingDay(now.toLocalDate())) {
             return;
         }
@@ -82,7 +85,7 @@ public class IntradayTrackSampler {
      * @return 窗口内返回 true
      */
     public boolean sampling() {
-        LocalDateTime now = LocalDateTime.now(ZoneId.of(taskProperties.getZone()));
+        LocalDateTime now = fundClock.now();
         return taskProperties.isEnabled() && inTradingWindow(now)
                 && tradingCalendar.isTradingDay(now.toLocalDate());
     }

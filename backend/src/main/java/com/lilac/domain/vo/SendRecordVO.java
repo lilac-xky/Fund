@@ -49,6 +49,19 @@ public class SendRecordVO implements Serializable {
      */
     private String contentPath;
 
+    /** 最近一次发送尝试的正文留存路径 */
+    private String lastAttemptContentPath;
+
+    /**
+     * 该时点是否曾至少成功投递一次
+     */
+    private Boolean everSucceeded;
+
+    /**
+     * 投递尝试次数
+     */
+    private Integer attemptCount;
+
     /**
      * 创建时间
      */

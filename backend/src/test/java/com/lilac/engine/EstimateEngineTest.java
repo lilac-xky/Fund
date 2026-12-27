@@ -46,7 +46,7 @@ class EstimateEngineTest {
         thresholds = new EstimateThresholds();
         engine = new EstimateEngine(new HoldingWeightCalculator(), new TierResolver(),
                 new ConfidenceResolver(), new ErrorHistoryCalculator(), new BondBaselineEstimator(),
-                thresholds);
+                thresholds, new EstimateBranchResolver());
     }
 
     /**
@@ -204,6 +204,7 @@ class EstimateEngineTest {
 
         assertThat(outcome.getBranch()).isEqualTo(EstimateBranch.BOND_PROXY);
         assertThat(outcome.getEstimatedChange()).isEqualByComparingTo("0.0200");
+        assertThat(new EstimateConverter().toVO(outcome).getQuoteDateSource()).isEqualTo("BOND_SINGLE_PROXY");
         assertThat(outcome.getRemarks()).anyMatch(note -> note.contains("债券"));
     }
 

@@ -127,9 +127,21 @@ npm run type-check # 仅类型检查
 npm run format     # Prettier 格式化
 ```
 
-**十二张业务表**由 `backend/src/main/resources/db/schema.sql` 在启动时自动创建（全部 `IF NOT EXISTS`），旧库的加列由 `SchemaColumnUpgrader` 补齐，不需要手工建表。
+生成前端接口代码由使用者本人执行，令牌只放本机环境变量、不要写进仓库：
 
-**这五张表不可从上游重建，要单独备份**：`holding` 与 `holding_change`（持仓与买卖流水）、`strategy_param`（手工设定的策略参数）、`estimate_snapshot`（当日预估留档）、`estimate_error`（误差历史）。
+```bash
+cd frontend
+export APIFOX_ACCESS_TOKEN=...    # Apifox 头像 → 账号设置 → API 访问令牌
+npm run openapi
+# 或在 Apifox 导出 OpenAPI JSON 后基于本地文件生成
+APIFOX_OPENAPI_FILE=./apifox-openapi.json npm run openapi
+```
+
+后端回归需使用独立测试库、隔离 Redis、临时数据目录与模拟邮件出口。两项原邮件测试断言已按 FIX-062 的邮件收敛要求更新：未触发债券提醒不再输出“未达阈值”，无策略/网格内容时不渲染空段；修改后邮件测试 21 项通过。前端当前没有独立测试脚本，只提供格式化与类型检查。
+
+**十三张业务表**由 `backend/src/main/resources/db/schema.sql` 在启动时自动创建（全部 `IF NOT EXISTS`），旧库的加列由 `SchemaColumnUpgrader` 补齐，不需要手工建表。
+
+**这六张表不可从上游重建，要单独备份**：`holding` 与 `holding_change`（持仓与买卖流水）、`strategy_param`（手工设定的策略参数）、`estimate_snapshot`（当日预估留档）、`estimate_error`（误差历史）、`estimate_formal_batch`（正式预估批次及发送追踪）。快照的 `batchId` 关联正式批次；正式批次缺失时，旧版无批次快照仍按历史口径保留。完整升级、恢复与重复执行要求见 `docs/02-tech/REFACTOR-数据库升级与回退.md`。
 
 `fund_catalog`、`fund_net_worth`、`index_dividend`、`estimate_gold_beta`、`source_event` 都能重新生成或不影响业务，`send_record` 只是发送留痕。
 
@@ -158,9 +170,16 @@ npm run format     # Prettier 格式化
 | 这工具要做什么 | [需求 PRD](docs/01-requirements/PRD.md) |
 | 技术怎么定、为什么这么定 | [技术 PRD](docs/02-tech/TECH-PRD.md) · [决策记录](docs/02-tech/decisions.md) |
 | 做到哪了、还剩什么 | [路线图](docs/03-plan/ROADMAP.md) · [issue 清单](docs/03-plan/ISSUES.md) |
+| 重构先改哪里、如何验收 | [重构计划](docs/03-plan/REFACTOR.md)（仅本地留存） |
 | 估算精度的实测依据 | [研究目录](docs/04-research/) |
 | 编码规范 | [规范目录](docs/05-conventions/) |
 | 某个功能具体怎么实现 | [功能文档索引](docs/06-features/README.md) |
+| 重构后还需改什么、如何复审 | [重构复审整改交接单](docs/03-plan/REFACTOR-FOLLOWUP.md)（仅本地留存） |
+| 第二轮复审发现了哪些问题 | [第二轮复审整改交接单](docs/03-plan/REFACTOR-FOLLOWUP-R2.md)（仅本地留存） |
+| 账本与历史结果修复 | [第二轮复审整改实现](docs/06-features/domain/FIX-REFACTOR-R2-账本与历史结果复审整改.md)（仅本地留存） |
+| 第三轮账单替换怎么改、怎么验收 | [第三轮账单替换整改方案](docs/03-plan/REFACTOR-FOLLOWUP-R3-账单替换整改方案.md)（仅本地留存） |
+| 账单替换与持仓回放的实现 | [第三轮复审整改实现](docs/06-features/domain/FIX-REFACTOR-R3-账单替换与持仓回放.md)（仅本地留存） |
+| 本轮重构的实现与验收 | [缓存隔离](docs/06-features/estimate/REFACTOR-P0-01-预估缓存隔离.md) · [正式批次](docs/06-features/estimate/REFACTOR-P0-02-正式预估批次.md) · [流水分类](docs/06-features/holding/REFACTOR-P0-03-结构化持仓流水.md) · [分支统一](docs/06-features/estimate/REFACTOR-P1-01-统一预估分支.md) · [日历时钟](docs/06-features/task/REFACTOR-P1-02-统一交易日历与时钟.md) · [成交计算](docs/06-features/holding/REFACTOR-P1-03-持仓成交计算抽取.md) · [导入拆分](docs/06-features/holding/REFACTOR-P1-04-导入分组与手工清理抽取.md) · [页面拆分](docs/06-features/web/REFACTOR-P1-05-拆分大型页面.md) · [查询装配](docs/06-features/holding/REFACTOR-P1-06-持仓查询装配抽取.md) |
 
 `docs/06-features/` 下有四十多份实现文档，按模块分目录，每份写完就不再回改——它记录的是**当时的决定和当时的取舍**，不是最新状态。要看现状以代码为准。
 

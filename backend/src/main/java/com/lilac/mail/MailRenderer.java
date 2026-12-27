@@ -63,10 +63,12 @@ public class MailRenderer {
             appendEmptyNotice(builder, content);
         } else if (content.getPoint() == SendPoint.EVENING) {
             appendHeader(builder, content);
+            appendSourceNoticeHtml(builder, content);
             appendCalibrationSection(builder, content);
             appendFooter(builder, content);
         } else {
             appendHeader(builder, content);
+            appendSourceNoticeHtml(builder, content);
             appendEstimateTable(builder, content);
             appendUnavailableSection(builder, content);
             if (content.fullSections()) {
@@ -103,6 +105,9 @@ public class MailRenderer {
         String title = content.getPoint() == null ? "收盘前提醒" : content.getPoint().getMailTitle();
         lines.add("Fund " + title + " " + content.getTradeDate());
         lines.add("数据截止：" + dataCutoff(content) + "    行情日期：" + text(content.getQuoteDate()));
+        if (content.getSourceNotice() != null && !content.getSourceNotice().isBlank()) {
+            lines.add("数据来源：" + content.getSourceNotice());
+        }
         lines.add("");
         if (content.getPoint() == SendPoint.EVENING) {
             appendCalibrationText(lines, content.getCalibration());
@@ -515,6 +520,22 @@ public class MailRenderer {
      * @param content 邮件模型
      * @return 截止文字
      */
+    /**
+     * 在 HTML 正文显示历史来源、缺失原因或盘后补算时间
+     *
+     * @param builder HTML 构造器
+     * @param content 邮件模型
+     */
+    private void appendSourceNoticeHtml(StringBuilder builder, MailContent content) {
+        String notice = content.getSourceNotice();
+        if (notice == null || notice.isBlank()) {
+            return;
+        }
+        builder.append("<p style=\"font-size:12px;line-height:1.7;color:#8a6d3b;background:#fff7e6;")
+                .append("border:1px solid #ffe2b8;border-radius:6px;padding:8px 10px;margin:8px 0;\">")
+                .append("数据来源：").append(escape(notice)).append("</p>");
+    }
+
     private String dataCutoff(MailContent content) {
         if (content.getDataCutoffDate() != null) {
             return content.getDataCutoffDate().toString();

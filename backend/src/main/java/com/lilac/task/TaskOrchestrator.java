@@ -1,6 +1,7 @@
 package com.lilac.task;
 
 import com.lilac.config.TaskProperties;
+import com.lilac.config.FundClock;
 import com.lilac.domain.vo.SendRecordVO;
 import com.lilac.domain.vo.TaskOverviewVO;
 import com.lilac.domain.vo.TaskPointStatusVO;
@@ -9,6 +10,7 @@ import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.enums.SendPoint;
 import com.lilac.enums.SendStatus;
 import com.lilac.enums.TaskTrigger;
+import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.NetWorthReadinessService;
 import com.lilac.task.model.PointOutcome;
 import com.lilac.utils.ThrowUtils;
@@ -20,9 +22,9 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 四时点任务编排，负责到点触发、启动补跑、时钟跳变拦截、留痕与手动触发
@@ -50,6 +52,21 @@ public class TaskOrchestrator {
 
     private final NetWorthReadinessService netWorthReadinessService;
 
+    private final EstimateFormalBatchService estimateFormalBatchService;
+
+    private final FundClock fundClock;
+
+    private final FormalTaskPolicy formalTaskPolicy;
+
+    private static final int LOCK_STRIPES = 64;
+
+    private final ReentrantLock[] executionLocks = new ReentrantLock[LOCK_STRIPES];
+
+    /**
+     * 仅投递缺口通知时的可重试失败原因
+     */
+    private static final String GAP_NOTICE_REASON = "正式预估未产出，缺口通知已投递；等待正式结果后可重试";
+
     /**
      * 注入调度依赖，编排层只做时序与留痕，产出交给分派器
      *
@@ -60,11 +77,16 @@ public class TaskOrchestrator {
      * @param dispatcher           产出分派器
      * @param mailArchive          邮件留存，供总览带出未送达件
      * @param netWorthReadinessService 晚间净值就绪判定
+     * @param estimateFormalBatchService 收盘前正式批次业务
+     * @param fundClock            业务时钟
+     * @param formalTaskPolicy     正式任务时段闸门
      */
     public TaskOrchestrator(TaskProperties taskProperties, TradingCalendar tradingCalendar,
                             ClockGuard clockGuard, SendLedger sendLedger, TaskOutcomeDispatcher dispatcher,
-                            com.lilac.mail.MailArchive mailArchive,
-                            NetWorthReadinessService netWorthReadinessService) {
+                             com.lilac.mail.MailArchive mailArchive,
+                             NetWorthReadinessService netWorthReadinessService,
+                             EstimateFormalBatchService estimateFormalBatchService,
+                             FundClock fundClock, FormalTaskPolicy formalTaskPolicy) {
         this.taskProperties = taskProperties;
         this.tradingCalendar = tradingCalendar;
         this.clockGuard = clockGuard;
@@ -72,6 +94,12 @@ public class TaskOrchestrator {
         this.dispatcher = dispatcher;
         this.mailArchive = mailArchive;
         this.netWorthReadinessService = netWorthReadinessService;
+        this.estimateFormalBatchService = estimateFormalBatchService;
+        this.fundClock = fundClock;
+        this.formalTaskPolicy = formalTaskPolicy;
+        for (int i = 0; i < executionLocks.length; i++) {
+            executionLocks[i] = new ReentrantLock();
+        }
     }
 
     /**
@@ -288,10 +316,32 @@ public class TaskOrchestrator {
     public PointOutcome triggerManually(SendPoint point, LocalDate tradeDate, boolean resend) {
         ThrowUtils.throwIf(point == null, HttpsCodeEnum.PARAMS_ERROR, "时点不能为空");
         LocalDate date = tradeDate == null ? now().toLocalDate() : tradeDate;
+        ThrowUtils.throwIf(date.isAfter(now().toLocalDate()), HttpsCodeEnum.PARAMS_ERROR,
+                "未来日期不能手动触发");
         ThrowUtils.throwIf(!tradingCalendar.isTradingDay(date), HttpsCodeEnum.PARAMS_ERROR,
                 date + " 非交易日，不能手动触发");
         boolean withResend = resend || sendLedger.alreadyFailed(date, point);
         return execute(point, date, TaskTrigger.MANUAL, withResend);
+    }
+
+    /**
+     * 明确重发已有结果，不创建新正式批次，resend 仍只表示附带未送达摘要
+     *
+     * @param point     时点
+     * @param tradeDate 交易日，为空取今日
+     * @return 本次执行结果
+     */
+    public PointOutcome redeliver(SendPoint point, LocalDate tradeDate) {
+        ThrowUtils.throwIf(point == null, HttpsCodeEnum.PARAMS_ERROR, "时点不能为空");
+        LocalDate date = tradeDate == null ? now().toLocalDate() : tradeDate;
+        ThrowUtils.throwIf(date.isAfter(now().toLocalDate()), HttpsCodeEnum.PARAMS_ERROR,
+                "未来日期不能重发正式结果");
+        ThrowUtils.throwIf(!tradingCalendar.isTradingDay(date), HttpsCodeEnum.PARAMS_ERROR,
+                date + " 非交易日，不能重发");
+        if (point == SendPoint.PRE_CLOSE) {
+            formalTaskPolicy.assertCanRedeliver(date);
+        }
+        return execute(point, date, TaskTrigger.MANUAL, true, Boolean.TRUE);
     }
 
     /**
@@ -304,8 +354,60 @@ public class TaskOrchestrator {
      * @return 产出结果
      */
     private PointOutcome execute(SendPoint point, LocalDate date, TaskTrigger trigger, boolean resend) {
+        return execute(point, date, trigger, resend, Boolean.FALSE);
+    }
+
+    /**
+     * 按时点串行执行，进入锁后重查正式批次窗口与已发状态
+     *
+     * @param point      时点
+     * @param date       交易日
+     * @param trigger    触发来源
+     * @param resend     是否补发
+     * @param redelivery 是否明确重发已有结果
+     * @return 产出结果
+     */
+    private PointOutcome execute(SendPoint point, LocalDate date, TaskTrigger trigger, boolean resend,
+                                 Boolean redelivery) {
+        ReentrantLock lock = executionLocks[Math.floorMod((date + "|" + point).hashCode(), LOCK_STRIPES)];
+        lock.lock();
+        try {
+            return executeLocked(point, date, trigger, resend, redelivery);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * 获取时点锁后再次校验正式窗口和成功状态，再写发送台账
+     *
+     * @param point      时点
+     * @param date       交易日
+     * @param trigger    触发来源
+     * @param resend     是否补发
+     * @param redelivery 是否明确重发已有结果
+     * @return 产出结果
+     */
+    private PointOutcome executeLocked(SendPoint point, LocalDate date, TaskTrigger trigger, boolean resend,
+                                      Boolean redelivery) {
+        if (point == SendPoint.PRE_CLOSE) {
+            formalTaskPolicy.assertCanPrepare(date);
+        }
+        if (!Boolean.TRUE.equals(redelivery) && sendLedger.alreadySent(date, point)) {
+            log.info("交易日 {} 时点 {} 已成功，不重复投递", date, point);
+            return PointOutcome.ok("该交易日的提醒已发送");
+        }
         sendLedger.markPending(date, point);
-        PointOutcome outcome = dispatcher.dispatch(point, date, resend);
+        boolean historical = date.isBefore(now().toLocalDate())
+                || (point == SendPoint.PRE_CLOSE && Boolean.TRUE.equals(redelivery));
+        PointOutcome outcome = historical ? dispatcher.dispatchHistorical(point, date, resend)
+                : dispatcher.dispatch(point, date, resend);
+        recordFormalOutcome(outcome, trigger);
+        if (outcome.isSuccess() && Boolean.TRUE.equals(outcome.getGapNotice())) {
+            sendLedger.markFailed(date, point, GAP_NOTICE_REASON, outcome.getContentPath());
+            log.warn("时点 {} 仅投递缺口通知，正式结果仍缺失：{}", point, outcome.getDetail());
+            return outcome;
+        }
         if (outcome.isSuccess()) {
             sendLedger.markSent(date, point, trigger, outcome.getContentPath());
             log.info("时点 {} 执行成功（{}）：{}", point, trigger.getLabel(), outcome.getDetail());
@@ -314,6 +416,28 @@ public class TaskOrchestrator {
             log.warn("时点 {} 执行失败（{}）：{}", point, trigger.getLabel(), outcome.getFailReason());
         }
         return outcome;
+    }
+
+    /**
+     * 把正式批次的邮件发送结果写回批次，写入失败只告警不影响已完成的发信
+     *
+     * @param outcome 本次产出结果
+     * @param trigger 触发来源
+     */
+    private void recordFormalOutcome(PointOutcome outcome, TaskTrigger trigger) {
+        if (outcome.getFormalBatchId() == null) {
+            return;
+        }
+        SendStatus status = !outcome.isSuccess() ? SendStatus.FAILED
+                : (trigger == TaskTrigger.SCHEDULED ? SendStatus.SENT : SendStatus.RESENT);
+        try {
+            if (!estimateFormalBatchService.recordOutcome(Long.valueOf(outcome.getFormalBatchId()), status,
+                    outcome.getContentPath())) {
+                log.warn("正式预估批次发送结果未记录 批次={} 状态={}", outcome.getFormalBatchId(), status);
+            }
+        } catch (RuntimeException e) {
+            log.warn("正式预估批次发送结果记录失败 批次={}：{}", outcome.getFormalBatchId(), e.getMessage());
+        }
     }
 
     /**
@@ -380,8 +504,14 @@ public class TaskOrchestrator {
         item.setSentTime(record == null ? null : record.getSentTime());
         item.setFailReason(record == null ? null : record.getFailReason());
         item.setContentPath(record == null ? null : record.getContentPath());
-        boolean done = record != null
-                && (record.getStatus() == SendStatus.SENT || record.getStatus() == SendStatus.RESENT);
+        item.setLastAttemptContentPath(record == null ? null : record.getLastAttemptContentPath());
+        boolean everSucceeded = record != null
+                && (Boolean.TRUE.equals(record.getEverSucceeded())
+                || record.getStatus() == SendStatus.SENT || record.getStatus() == SendStatus.RESENT);
+        if (record != null && everSucceeded && record.getStatus() == SendStatus.FAILED) {
+            item.setStatusLabel("重发失败（曾成功）");
+        }
+        boolean done = everSucceeded;
         boolean passed = now.isAfter(LocalDateTime.of(date, schedule.getTime()));
         // 晚间等净值是正常流程，不该标成「过期未成功」，否则又是一次误导
         String waitingNote = waitingNoteOf(point, date, now, done);
@@ -498,6 +628,6 @@ public class TaskOrchestrator {
      * @return 当前时间
      */
     private LocalDateTime now() {
-        return LocalDateTime.now(ZoneId.of(taskProperties.getZone()));
+        return fundClock.now();
     }
 }

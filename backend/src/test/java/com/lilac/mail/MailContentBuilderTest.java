@@ -6,6 +6,7 @@ import com.lilac.domain.vo.BondAdvisoryVO;
 import com.lilac.domain.vo.CalibrationResultVO;
 import com.lilac.domain.vo.DividendAdvisoryVO;
 import com.lilac.domain.vo.EstimateBatchVO;
+import com.lilac.domain.vo.EstimateFormalBatchVO;
 import com.lilac.domain.vo.EstimateVO;
 import com.lilac.domain.vo.HoldingVO;
 import com.lilac.domain.vo.IndicatorAdvisoryVO;
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,6 +40,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -86,6 +89,71 @@ class MailContentBuilderTest {
 
         assertThat(content.empty()).isTrue();
         assertThat(content.getVarietyCount()).isZero();
+    }
+
+    /**
+     * 历史缺失固定批次时只提示来源缺失，不调用当前持仓或今日策略
+     */
+    @Test
+    @DisplayName("历史早盘无来源提示缺失且不读今日数据")
+    void historicalMorningMissingSource() {
+        MailContent content = builder.buildHistorical(SendPoint.MORNING, TRADE_DATE, null, null);
+        MailRenderer renderer = new MailRenderer();
+
+        assertThat(content.empty()).isFalse();
+        assertThat(renderer.text(content)).contains("来源缺失").doesNotContain("未配置持仓");
+        assertThat(renderer.html(content)).contains("来源缺失").doesNotContain("未配置持仓");
+        verifyNoInteractions(holdingService, varietyService, dividendAdviceService, indexDividendService,
+                gridAdviceService, bondMonitorService, indicatorService, lessonAdviceService);
+    }
+
+    /**
+     * 历史收盘前只按固定批次还原预估并标注盘后补算时间，策略正文不伪造
+     */
+    @Test
+    @DisplayName("历史固定批次还原预估并标明补算及策略缺失")
+    void historicalPreCloseFixedBatchOnly() {
+        EstimateBatchVO estimate = estimateWithOne();
+        estimate.setAfterClose(Boolean.TRUE);
+        estimate.setComputedAt(LocalDateTime.of(2026, 10, 30, 16, 20));
+        EstimateFormalBatchVO batch = new EstimateFormalBatchVO();
+        batch.setTradeDate(TRADE_DATE);
+        batch.setAfterClose(Boolean.TRUE);
+        batch.setComputedAt(LocalDateTime.of(2026, 10, 30, 16, 20));
+        batch.setEstimate(estimate);
+        MailRenderer renderer = new MailRenderer();
+
+        MailContent content = builder.buildHistorical(SendPoint.PRE_CLOSE, TRADE_DATE, batch, null);
+
+        assertThat(content.getItems()).hasSize(1);
+        assertThat(content.getVarietyCount()).isEqualTo(1);
+        assertThat(content.getSourceNotice()).contains("固定批次", "策略提醒", "盘后补算", "16:20");
+        assertThat(renderer.text(content)).contains("数据来源：", "盘后补算", "2026-10-30T16:20")
+                .doesNotContain("【策略提醒】");
+        assertThat(renderer.html(content)).contains("数据来源", "盘后补算", "策略提醒原正文")
+                .doesNotContain("策略提醒</h3>");
+        verifyNoInteractions(holdingService, varietyService, dividendAdviceService, indexDividendService,
+                gridAdviceService, bondMonitorService, indicatorService, lessonAdviceService);
+    }
+
+    /**
+     * 晚间当前清仓时仍按校准结果发内容，不能因持仓为空短路
+     */
+    @Test
+    @DisplayName("晚间清仓后仍渲染校准结果")
+    void eveningRendersAfterHoldingsCleared() {
+        when(holdingService.listHolding(any(HoldingQueryRequest.class))).thenReturn(List.of());
+        CalibrationResultVO calibration = new CalibrationResultVO();
+        calibration.setCalibratedCount(1);
+        calibration.setGapCount(1);
+        MailRenderer renderer = new MailRenderer();
+
+        MailContent content = builder.build(SendPoint.EVENING, TRADE_DATE, null, calibration);
+
+        assertThat(content.empty()).isFalse();
+        assertThat(content.getCalibration()).isSameAs(calibration);
+        assertThat(renderer.text(content)).contains("对照 1 只", "缺口 1 只");
+        assertThat(renderer.html(content)).contains("对照").doesNotContain("未配置持仓");
     }
 
     /**
@@ -188,7 +256,10 @@ class MailContentBuilderTest {
         when(bondMonitorService.adviseAll()).thenReturn(bondAdvisory(false));
 
         MailContent content = builder.build(SendPoint.PRE_CLOSE, TRADE_DATE, estimateWithOne(), null);
-        assertThat(content.getBondSummary()).anySatisfy(item -> assertThat(item).contains("未达换仓阈值"));
+        assertThat(content.getBondSummary()).isEmpty();
+        MailRenderer renderer = new MailRenderer();
+        assertThat(renderer.text(content)).doesNotContain("未达换仓阈值");
+        assertThat(renderer.html(content)).doesNotContain("未达换仓阈值");
     }
 
     /**

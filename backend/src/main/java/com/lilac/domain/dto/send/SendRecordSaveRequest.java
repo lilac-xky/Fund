@@ -44,5 +44,15 @@ public class SendRecordSaveRequest implements Serializable {
      */
     private String contentPath;
 
+    /**
+     * 该时点是否曾至少成功投递一次
+     */
+    private Boolean everSucceeded;
+
+    /**
+     * 投递尝试次数
+     */
+    private Integer attemptCount;
+
     private static final long serialVersionUID = 1L;
 }

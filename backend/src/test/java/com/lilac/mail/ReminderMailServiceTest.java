@@ -21,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * 邮件链路验收测试，SMTP 用桩替换，重点验证未配置、失败留存与四个时点各自出口
  */
-@SpringBootTest
+@SpringBootTest(properties = "fund.mail.enabled=true")
 @Transactional
 class ReminderMailServiceTest {
 

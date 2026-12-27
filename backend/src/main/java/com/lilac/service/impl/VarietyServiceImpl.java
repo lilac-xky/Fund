@@ -16,6 +16,7 @@ import com.lilac.domain.vo.HoldingVO;
 import com.lilac.domain.vo.PendingCategoryVO;
 import com.lilac.domain.vo.PendingItemVO;
 import com.lilac.domain.vo.VarietyVO;
+import com.lilac.engine.EstimateCacheInvalidator;
 import com.lilac.enums.FundCategory;
 import com.lilac.enums.HoldingStatus;
 import com.lilac.enums.HttpsCodeEnum;
@@ -70,6 +71,9 @@ public class VarietyServiceImpl implements VarietyService {
     @Resource
     private HoldingService holdingService;
 
+    @Resource
+    private EstimateCacheInvalidator estimateCacheInvalidator;
+
     /**
      * 统一查询品种
      *
@@ -106,11 +110,19 @@ public class VarietyServiceImpl implements VarietyService {
         List<Variety> existing = varietyMapper.selectListByQuery(QueryWrapper.create()
                 .eq(Variety::getVarietyKey, query.getVarietyKey()));
         if (existing.isEmpty()) {
-            return varietyMapper.insertSelective(variety) > 0;
+            boolean changed = varietyMapper.insertSelective(variety) > 0;
+            if (changed) {
+                estimateCacheInvalidator.invalidateAfterCommit();
+            }
+            return changed;
         }
         // 沿用已存在行的雪花主键，否则会写成新行并撞上业务唯一索引
         variety.setId(existing.get(0).getId());
-        return varietyMapper.update(variety) > 0;
+        boolean changed = varietyMapper.update(variety) > 0;
+        if (changed) {
+            estimateCacheInvalidator.invalidateAfterCommit();
+        }
+        return changed;
     }
 
     /**
@@ -203,6 +215,9 @@ public class VarietyServiceImpl implements VarietyService {
                 updated++;
             }
         }
+        if (updated > 0) {
+            estimateCacheInvalidator.invalidateAfterCommit();
+        }
         log.info("批量指定类型完成 类型={} 处理 {} 只", request.getCategory(), updated);
         return updated;
     }
@@ -224,13 +239,16 @@ public class VarietyServiceImpl implements VarietyService {
                 HttpsCodeEnum.PARAMS_ERROR, "品种业务主键不能为空");
         String key = varietyKey.trim();
         Variety variety = varietyMapper.selectOneByQuery(QueryWrapper.create()
-                .eq(Variety::getVarietyKey, key));
+                .eq(Variety::getVarietyKey, key).forUpdate());
         ThrowUtils.throwIf(variety == null, HttpsCodeEnum.NOT_FOUND_ERROR, "品种 " + key + " 不存在");
 
         int holdings = holdingMapper.deleteByQuery(QueryWrapper.create()
                 .eq(Holding::getVarietyKey, key));
         int changes = holdingChangeMapper.deleteByQuery(QueryWrapper.create()
                 .eq(HoldingChange::getVarietyKey, key));
+        if (holdings > 0 || changes > 0) {
+            estimateCacheInvalidator.invalidateAfterCommit();
+        }
         if (!clearEstimate) {
             log.info("品种重置完成 key={} 持仓 {} 变动 {}，复盘数据按默认保留", key, holdings, changes);
             return "已重置 " + variety.getVarietyName() + "：持仓批次 " + holdings + " 条、变动历史 "
@@ -243,6 +261,9 @@ public class VarietyServiceImpl implements VarietyService {
                 .eq(EstimateError::getVarietyKey, key));
         int beta = estimateGoldBetaMapper.deleteByQuery(QueryWrapper.create()
                 .eq(EstimateGoldBeta::getVarietyKey, key));
+        if (snapshots > 0 || errors > 0 || beta > 0) {
+            estimateCacheInvalidator.invalidateAfterCommit();
+        }
         log.info("品种重置完成（含复盘数据） key={} 持仓 {} 变动 {} 留存 {} 误差 {} β {}",
                 key, holdings, changes, snapshots, errors, beta);
         return "已重置 " + variety.getVarietyName() + "：持仓批次 " + holdings + " 条、变动历史 "

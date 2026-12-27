@@ -7,6 +7,7 @@ import com.lilac.adapter.model.MarketHistory;
 import com.lilac.adapter.quote.MarketQuoteAdapter;
 import com.lilac.domain.dto.estimate.EstimateBacktestRequest;
 import com.lilac.domain.dto.variety.VarietyQueryRequest;
+import com.lilac.domain.entity.FundCatalog;
 import com.lilac.domain.vo.BacktestItemVO;
 import com.lilac.domain.vo.BacktestParamVO;
 import com.lilac.domain.vo.BacktestResultVO;
@@ -16,6 +17,7 @@ import com.lilac.engine.BetaRegressor;
 import com.lilac.engine.BondBaselineEstimator;
 import com.lilac.engine.BondMultiProxyEstimator;
 import com.lilac.engine.BenchmarkResolver;
+import com.lilac.engine.EstimateBranchResolver;
 import com.lilac.engine.EstimateThresholds;
 import com.lilac.engine.GoldBetaEstimator;
 import com.lilac.engine.model.BetaModel;
@@ -25,6 +27,7 @@ import com.lilac.enums.FundCategory;
 import com.lilac.enums.HttpsCodeEnum;
 import com.lilac.enums.VarietyType;
 import com.lilac.service.EstimateBacktestService;
+import com.lilac.service.FundCatalogService;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.VarietyService;
 import com.lilac.setting.SettingOverrideResolver;
@@ -59,6 +62,12 @@ public class EstimateBacktestServiceImpl implements EstimateBacktestService {
 
     @Resource
     private VarietyService varietyService;
+
+    @Resource
+    private FundCatalogService fundCatalogService;
+
+    @Resource
+    private EstimateBranchResolver branchResolver;
 
     @Resource
     private FundNetWorthService fundNetWorthService;
@@ -153,7 +162,9 @@ public class EstimateBacktestServiceImpl implements EstimateBacktestService {
             notes.add(variety.getVarietyCode() + " 为混合型，不承诺点估计，未参与回测");
             return List.of();
         }
-        String proxySymbol = benchmarkResolver.resolve(variety, null);
+        FundCatalog catalog = fundCatalogService.findByCode(variety.getVarietyCode());
+        String rawFundType = catalog == null ? null : catalog.getFundType();
+        String proxySymbol = benchmarkResolver.resolve(variety, rawFundType);
         if (proxySymbol == null) {
             notes.add(variety.getVarietyCode() + " 未解析到代理标的，未参与回测");
             return List.of();
@@ -168,7 +179,16 @@ public class EstimateBacktestServiceImpl implements EstimateBacktestService {
             notes.add(variety.getVarietyCode() + " 代理标的 " + proxySymbol + " 日线取不到，未参与回测");
             return List.of();
         }
-        EstimateBranch branch = branchOf(variety, category);
+        EstimateBranch resolvedBranch = branchResolver.resolve(variety, proxySymbol, rawFundType);
+        if (resolvedBranch == EstimateBranch.UNAVAILABLE) {
+            notes.add(variety.getVarietyCode() + " 当前分支无法预估，未参与回测");
+            return List.of();
+        }
+        boolean proxyApproximation = resolvedBranch == EstimateBranch.STOCK_WEIGHTED;
+        EstimateBranch branch = proxyApproximation ? EstimateBranch.INDEX_ONLY : resolvedBranch;
+        if (proxyApproximation) {
+            notes.add(variety.getVarietyCode() + " 正式分支为持仓加权，历史持仓不可得，回测按代理指数近似（不代表正式口径）");
+        }
         // 债券多代理：把每个代理的日线一次取齐，逐日合成时按日期取
         Map<String, List<MarketBar>> bondBars = branch == EstimateBranch.BOND_PROXY
                 ? fetchBondProxyBars(effective) : Map.of();
@@ -192,7 +212,11 @@ public class EstimateBacktestServiceImpl implements EstimateBacktestService {
             if (predicted == null) {
                 continue;
             }
-            items.add(itemOf(variety, branch, day, predicted, point.getEquityReturn(), effective));
+            BacktestItemVO item = itemOf(variety, branch, day, predicted, point.getEquityReturn(), effective);
+            if (proxyApproximation) {
+                item.setBranchLabel("指数直取（持仓加权代理近似）");
+            }
+            items.add(item);
         }
         return items;
     }
@@ -304,23 +328,6 @@ public class EstimateBacktestServiceImpl implements EstimateBacktestService {
             return model == null ? proxyChange : model.predict(proxyChange);
         }
         return proxyChange;
-    }
-
-    /**
-     * 判定分支，与预估引擎保持同一套规则；回测只重放三条代理分支，持仓加权另行说明
-     *
-     * @param variety  品种
-     * @param category 基金类型
-     * @return 分支
-     */
-    private EstimateBranch branchOf(VarietyVO variety, FundCategory category) {
-        if (category == FundCategory.GOLD) {
-            return EstimateBranch.GOLD_PROXY;
-        }
-        if (category == FundCategory.BOND) {
-            return EstimateBranch.BOND_PROXY;
-        }
-        return EstimateBranch.INDEX_ONLY;
     }
 
     /**

@@ -109,7 +109,7 @@ export async function convert(body: API.HoldingConvertRequest, options?: { [key:
   })
 }
 
-/** 账单批量导入，整批在一个事务内按成交日回放，任一行失败整批回滚 POST /api/holding/import */
+/** 账单按独立基金或关联转换分组入账，每组按成交日回放并单独回滚 POST /api/holding/import */
 export async function importBatch(
   body: API.HoldingImportRequest,
   options?: { [key: string]: any },

@@ -2,6 +2,7 @@ package com.lilac.engine;
 
 import cn.hutool.json.JSONUtil;
 import com.lilac.domain.vo.EstimatePointVO;
+import com.lilac.config.FundClock;
 import com.lilac.engine.model.EstimateTrack;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RBucket;
@@ -37,13 +38,17 @@ public class EstimateTrackStore {
 
     private final RedissonClient redissonClient;
 
+    private final FundClock fundClock;
+
     /**
-     * 注入 Redis 客户端
+     * 注入 Redis 客户端与业务时钟
      *
      * @param redissonClient Redis 客户端
+     * @param fundClock      业务时钟
      */
-    public EstimateTrackStore(RedissonClient redissonClient) {
+    public EstimateTrackStore(RedissonClient redissonClient, FundClock fundClock) {
         this.redissonClient = redissonClient;
+        this.fundClock = fundClock;
     }
 
     /**
@@ -59,7 +64,7 @@ public class EstimateTrackStore {
         }
         try {
             EstimateTrack track = read(tradeDate);
-            LocalDateTime now = LocalDateTime.now();
+            LocalDateTime now = fundClock.now();
             if (!shouldAppend(track, overallChange, now)) {
                 return;
             }

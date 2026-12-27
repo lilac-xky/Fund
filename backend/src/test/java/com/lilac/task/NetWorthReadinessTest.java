@@ -5,6 +5,7 @@ import com.lilac.domain.vo.EstimateSnapshotVO;
 import com.lilac.domain.vo.VarietyVO;
 import com.lilac.engine.model.NetWorthReadiness;
 import com.lilac.service.EstimateSnapshotService;
+import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.FundSnapshotService;
 import com.lilac.service.VarietyService;
@@ -37,6 +38,8 @@ class NetWorthReadinessTest {
 
     private EstimateSnapshotService estimateSnapshotService;
 
+    private EstimateFormalBatchService estimateFormalBatchService;
+
     private FundNetWorthService fundNetWorthService;
 
     private VarietyService varietyService;
@@ -51,11 +54,13 @@ class NetWorthReadinessTest {
     @BeforeEach
     void setUp() {
         estimateSnapshotService = mock(EstimateSnapshotService.class);
+        estimateFormalBatchService = mock(EstimateFormalBatchService.class);
         fundNetWorthService = mock(FundNetWorthService.class);
         varietyService = mock(VarietyService.class);
         fundSnapshotService = mock(FundSnapshotService.class);
         readinessService = new NetWorthReadinessServiceImpl();
         ReflectionTestUtils.setField(readinessService, "estimateSnapshotService", estimateSnapshotService);
+        ReflectionTestUtils.setField(readinessService, "estimateFormalBatchService", estimateFormalBatchService);
         ReflectionTestUtils.setField(readinessService, "fundNetWorthService", fundNetWorthService);
         ReflectionTestUtils.setField(readinessService, "varietyService", varietyService);
         ReflectionTestUtils.setField(readinessService, "fundSnapshotService", fundSnapshotService);

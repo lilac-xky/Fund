@@ -165,6 +165,12 @@ public class CalibrationItemVO implements Serializable {
      */
     private String estimateSource;
 
+    /** 校准使用的正式批次主键 */
+    private Long batchId;
+
+    /** 校准使用的预估留存主键 */
+    private Long snapshotId;
+
     /**
      * 本条的说明文字，每条一句
      */

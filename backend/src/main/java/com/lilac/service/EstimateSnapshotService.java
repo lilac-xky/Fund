@@ -12,13 +12,14 @@ import java.util.List;
 public interface EstimateSnapshotService {
 
     /**
-     * 留存一批预估结果，同一只基金同一天存在则覆盖
+     * 留存正式预估批次结果，同一只基金同一天存在则覆盖
      *
      * @param items     预估结果
      * @param tradeDate 预估所属交易日
+     * @param batchId   正式预估批次主键
      * @return 实际写入条数
      */
-    int saveBatch(List<EstimateVO> items, LocalDate tradeDate);
+    int saveBatch(List<EstimateVO> items, LocalDate tradeDate, Long batchId);
 
     /**
      * 取指定交易日的全部留存，按品种业务主键索引
@@ -27,6 +28,14 @@ public interface EstimateSnapshotService {
      * @return 留存视图列表
      */
     List<EstimateSnapshotVO> listByDate(LocalDate tradeDate);
+
+    /**
+     * 取指定正式批次的逐只留存
+     *
+     * @param batchId 正式预估批次主键
+     * @return 留存视图列表
+     */
+    List<EstimateSnapshotVO> listByBatch(Long batchId);
 
     /**
      * 取日期区间内的全部留存，供区间导出补齐区间上下界与方向

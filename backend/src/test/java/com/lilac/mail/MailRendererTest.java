@@ -173,7 +173,7 @@ class MailRendererTest {
 
         MailContent preClose = contentWithOneEstimable();
         preClose.setPoint(SendPoint.PRE_CLOSE);
-        assertThat(renderer.text(preClose)).contains("【策略提醒】").contains("【网格提醒】");
+        assertThat(renderer.text(preClose)).doesNotContain("【策略提醒】").doesNotContain("【网格提醒】");
     }
 
     /**

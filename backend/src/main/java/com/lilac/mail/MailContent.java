@@ -161,6 +161,11 @@ public class MailContent implements Serializable {
      */
     private LocalDate dataCutoffDate;
 
+    /**
+     * 历史还原、来源缺失或盘后补算等必须在正文显示的数据来源说明
+     */
+    private String sourceNotice;
+
     private static final long serialVersionUID = 1L;
 
     /**
@@ -169,7 +174,7 @@ public class MailContent implements Serializable {
      * @return 无持仓返回 true
      */
     public boolean empty() {
-        return varietyCount == 0;
+        return varietyCount == 0 && sourceNotice == null && calibration == null;
     }
 
     /**

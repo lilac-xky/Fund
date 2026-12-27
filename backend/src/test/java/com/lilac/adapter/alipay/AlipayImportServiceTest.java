@@ -1,20 +1,29 @@
 package com.lilac.adapter.alipay;
 
+import com.lilac.domain.dto.holding.HoldingImportRow;
 import com.lilac.domain.entity.FundCatalog;
+import com.lilac.domain.entity.HoldingChange;
 import com.lilac.domain.entity.Variety;
+import com.lilac.domain.ledger.HoldingChangeClassifier;
+import com.lilac.enums.HoldingChangeType;
 import com.lilac.mapper.VarietyMapper;
 import com.lilac.service.FundCatalogService;
 import com.lilac.service.impl.AlipayImportServiceImpl;
+import com.lilac.service.support.HoldingImportManualPurger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.math.BigDecimal;
 import java.nio.charset.Charset;
+import java.time.LocalDate;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -42,6 +51,11 @@ class AlipayImportServiceTest {
     private VarietyMapper varietyMapper;
 
     /**
+     * 手工流水匹配桩，预览用例按需改写返回
+     */
+    private HoldingImportManualPurger manualPurger;
+
+    /**
      * 装配服务，基金全集与品种表用桩替代
      */
     @BeforeEach
@@ -50,6 +64,9 @@ class AlipayImportServiceTest {
         ReflectionTestUtils.setField(service, "alipayBillParser", new AlipayBillParser());
         ReflectionTestUtils.setField(service, "alipayFundClassifier", new AlipayFundClassifier());
         ReflectionTestUtils.setField(service, "fundNameMatcher", new FundNameMatcher());
+        ReflectionTestUtils.setField(service, "changeClassifier", new HoldingChangeClassifier());
+        this.manualPurger = mock(HoldingImportManualPurger.class);
+        ReflectionTestUtils.setField(service, "manualPurger", manualPurger);
 
         FundCatalogService catalogService = mock(FundCatalogService.class);
         when(catalogService.searchByName(anyString(), anyInt()))
@@ -209,6 +226,105 @@ class AlipayImportServiceTest {
         assertThat(row.getSelectable()).isFalse();
         // 名称要回填，让人看到「系统认成了哪一只」
         assertThat(row.getVarietyName()).isEqualTo("华商均衡成长混合C");
+    }
+
+    /**
+     * 两笔同日同额账单对应一条手工流水时，预览在相关行给出歧义原因与全部候选
+     */
+    @Test
+    @DisplayName("预览返回歧义原因与候选对应关系")
+    void previewShowsAmbiguousManualCandidates() {
+        when(manualPurger.revisionOf(any(HoldingChange.class))).thenReturn("rev-1");
+        when(manualPurger.matches(anyString(), anyList())).thenAnswer(invocation -> {
+            List<HoldingImportRow> unit = invocation.getArgument(1);
+            return List.of(matchOf(unit, true, "有 2 笔同日同额账单，请先选择与手工记录对应的一笔"));
+        });
+
+        List<AlipayImportRow> rows = preview(
+                row("2026010000000000000101", "2026/10/12 14:21", "蚂蚁财富-华商均衡成长混合C-买入", "100"),
+                row("2026010000000000000102", "2026/10/12 14:22", "蚂蚁财富-华商均衡成长混合C-买入", "100"));
+
+        assertThat(rows).hasSize(2);
+        for (AlipayImportRow row : rows) {
+            assertThat(row.getHasManualRecord()).isTrue();
+            assertThat(row.getManualMatchReason()).contains("同日同额");
+            assertThat(row.getManualReplaceCandidates()).hasSize(1);
+            AlipayImportRow.ManualReplaceCandidate candidate = row.getManualReplaceCandidates().get(0);
+            assertThat(candidate.getId()).isEqualTo("1234567890123456789");
+            assertThat(candidate.getRevision()).isEqualTo("rev-1");
+            assertThat(candidate.getAmbiguous()).isTrue();
+            assertThat(candidate.getReason()).contains("选择");
+            assertThat(candidate.getTradeNos()).containsExactlyInAnyOrder(
+                    "2026010000000000000101", "2026010000000000000102");
+            assertThat(candidate.getCandidateSets()).hasSize(2);
+            assertThat(candidate.getCandidateSets().stream().map(set -> set.getTradeNos().get(0)))
+                    .containsExactlyInAnyOrder("2026010000000000000101", "2026010000000000000102");
+            assertThat(candidate.getAmount()).isEqualByComparingTo("100");
+        }
+    }
+
+    /**
+     * 唯一汇总匹配在预览中给出完整一组候选，不标歧义
+     */
+    @Test
+    @DisplayName("预览返回唯一汇总候选的完整交易号组")
+    void previewShowsUniqueAggregateCandidate() {
+        when(manualPurger.revisionOf(any(HoldingChange.class))).thenReturn("rev-2");
+        when(manualPurger.matches(anyString(), anyList())).thenAnswer(invocation -> {
+            List<HoldingImportRow> unit = invocation.getArgument(1);
+            HoldingImportManualPurger.CandidateSet set = new HoldingImportManualPurger.CandidateSet(
+                    List.copyOf(unit), unit.stream().map(HoldingImportRow::getTradeNo).toList());
+            return List.of(new HoldingImportManualPurger.ManualMatch(manualChange(),
+                    List.of(set), false, null, false));
+        });
+
+        List<AlipayImportRow> rows = preview(
+                row("2026010000000000000111", "2026/7/24 10:20", "蚂蚁财富-华商均衡成长混合C-买入", "20"),
+                row("2026010000000000000112", "2026/9/2 10:20", "蚂蚁财富-华商均衡成长混合C-买入", "10"));
+
+        assertThat(rows).hasSize(2);
+        for (AlipayImportRow row : rows) {
+            assertThat(row.getManualMatchReason()).isNull();
+            AlipayImportRow.ManualReplaceCandidate candidate = row.getManualReplaceCandidates().get(0);
+            assertThat(candidate.getAmbiguous()).isFalse();
+            assertThat(candidate.getTradeNos()).hasSize(2)
+                    .contains("2026010000000000000111", "2026010000000000000112");
+            assertThat(candidate.getCandidateSets()).hasSize(1);
+            assertThat(candidate.getCandidateSets().get(0).getTradeNos()).hasSize(2);
+        }
+    }
+
+    /**
+     * 造一条手工流水匹配结果，候选方案取自本次传入的前两条账单
+     *
+     * @param unit      预览时传给匹配器的账单行
+     * @param ambiguous 是否歧义
+     * @param reason    歧义原因
+     * @return 匹配结果
+     */
+    private HoldingImportManualPurger.ManualMatch matchOf(List<HoldingImportRow> unit, boolean ambiguous,
+                                                         String reason) {
+        List<HoldingImportManualPurger.CandidateSet> sets = List.of(
+                new HoldingImportManualPurger.CandidateSet(List.of(unit.get(0)),
+                        List.of(unit.get(0).getTradeNo())),
+                new HoldingImportManualPurger.CandidateSet(List.of(unit.get(1)),
+                        List.of(unit.get(1).getTradeNo())));
+        return new HoldingImportManualPurger.ManualMatch(manualChange(), sets, ambiguous, reason, false);
+    }
+
+    /**
+     * 造一条手工买入流水
+     *
+     * @return 手工流水
+     */
+    private HoldingChange manualChange() {
+        HoldingChange change = new HoldingChange();
+        change.setId(1234567890123456789L);
+        change.setChangeType(HoldingChangeType.BUY);
+        change.setOpenDate(LocalDate.of(2026, 10, 12));
+        change.setShares(new BigDecimal("100"));
+        change.setUnitPrice(BigDecimal.ONE);
+        return change;
     }
 
     /**

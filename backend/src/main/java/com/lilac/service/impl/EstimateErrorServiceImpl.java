@@ -10,6 +10,8 @@ import com.lilac.mapper.EstimateErrorMapper;
 import com.lilac.service.EstimateErrorService;
 import com.lilac.utils.ThrowUtils;
 import com.mybatisflex.core.query.QueryWrapper;
+import com.mybatisflex.core.update.UpdateChain;
+import org.springframework.transaction.annotation.Transactional;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -51,6 +53,7 @@ public class EstimateErrorServiceImpl implements EstimateErrorService {
      * @return 是否成功
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public boolean saveEstimateError(EstimateErrorSaveRequest request) {
         ThrowUtils.throwIf(request == null, HttpsCodeEnum.PARAMS_ERROR);
         ThrowUtils.throwIf(request.getVarietyKey() == null || request.getTradeDate() == null,
@@ -63,7 +66,17 @@ public class EstimateErrorServiceImpl implements EstimateErrorService {
             return estimateErrorMapper.insertSelective(error) > 0;
         }
         // 沿用已存在行的主键，否则会写成新行并撞上「基金 + 交易日」唯一索引
-        error.setId(existing.get(0).getId());
-        return estimateErrorMapper.update(error) > 0;
+        EstimateError previous = existing.getFirst();
+        error.setId(previous.getId());
+        boolean updated = estimateErrorMapper.update(error) > 0;
+        if (updated && error.getBatchId() == null && previous.getBatchId() != null) {
+            UpdateChain.of(estimateErrorMapper).set(EstimateError::getBatchId, null)
+                    .where(EstimateError::getId).eq(error.getId()).update();
+        }
+        if (updated && error.getSnapshotId() == null && previous.getSnapshotId() != null) {
+            UpdateChain.of(estimateErrorMapper).set(EstimateError::getSnapshotId, null)
+                    .where(EstimateError::getId).eq(error.getId()).update();
+        }
+        return updated;
     }
 }

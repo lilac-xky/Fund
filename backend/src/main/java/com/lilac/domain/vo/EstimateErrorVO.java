@@ -98,6 +98,12 @@ public class EstimateErrorVO implements Serializable {
      */
     private String estimateSource;
 
+    /** 校准使用的正式批次主键 */
+    private Long batchId;
+
+    /** 校准使用的预估留存主键 */
+    private Long snapshotId;
+
     /**
      * 创建时间
      */

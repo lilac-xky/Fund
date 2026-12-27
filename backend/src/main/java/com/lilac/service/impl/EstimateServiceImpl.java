@@ -6,6 +6,7 @@ import com.lilac.adapter.model.MarketHistory;
 import com.lilac.adapter.model.MarketQuote;
 import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.adapter.quote.MarketQuoteAdapter;
+import com.lilac.config.FundClock;
 import com.lilac.domain.dto.estimate.EstimateBatchRequest;
 import com.lilac.domain.dto.estimate.EstimateErrorQueryRequest;
 import com.lilac.domain.dto.holding.HoldingQueryRequest;
@@ -24,6 +25,7 @@ import com.lilac.engine.BetaRegressor;
 import com.lilac.engine.BondBaselineEstimator;
 import com.lilac.engine.BondMultiProxyEstimator;
 import com.lilac.engine.EstimateCache;
+import com.lilac.engine.EstimateBranchResolver;
 import com.lilac.engine.EstimateConverter;
 import com.lilac.engine.EstimateEngine;
 import com.lilac.engine.EstimateThresholds;
@@ -42,7 +44,6 @@ import com.lilac.enums.VarietyType;
 import com.lilac.exception.BusinessException;
 import com.lilac.service.EstimateErrorService;
 import com.lilac.service.EstimateService;
-import com.lilac.service.EstimateSnapshotService;
 import com.lilac.service.FundCatalogService;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.FundSnapshotService;
@@ -103,6 +104,9 @@ public class EstimateServiceImpl implements EstimateService {
     private EstimateCache estimateCache;
 
     @Resource
+    private EstimateBranchResolver branchResolver;
+
+    @Resource
     private EstimateTrackStore estimateTrackStore;
 
     @Resource
@@ -124,10 +128,10 @@ public class EstimateServiceImpl implements EstimateService {
     private EstimateErrorService estimateErrorService;
 
     @Resource
-    private EstimateSnapshotService estimateSnapshotService;
+    private MarketQuoteAdapter marketQuoteAdapter;
 
     @Resource
-    private MarketQuoteAdapter marketQuoteAdapter;
+    private FundClock fundClock;
 
     /**
      * 按持仓批量预估当日涨跌，可预估与不可预估分两组，不可预估的不参与整体统计
@@ -138,26 +142,30 @@ public class EstimateServiceImpl implements EstimateService {
     @Override
     public EstimateBatchVO estimateBatch(EstimateBatchRequest request) {
         EstimateBatchRequest query = request == null ? new EstimateBatchRequest() : request;
-        LocalDate today = LocalDate.now();
+        LocalDate today = fundClock.today();
         boolean refresh = Boolean.TRUE.equals(query.getRefresh());
-        if (!refresh) {
-            Optional<EstimateBatchVO> cached = estimateCache.read(today);
-            if (cached.isPresent()) {
-                EstimateBatchVO hit = cached.get();
-                // 命中缓存也要记轨迹，否则一个交易时点内只有第一次请求留下点
-                recordTrack(hit, today);
-                return hit;
-            }
-        }
+        boolean fullScope = query.getVarietyKeys() == null || query.getVarietyKeys().isEmpty();
+        String cacheVersion = fullScope ? estimateCache.currentVersion() : null;
         List<String> varietyKeys = resolveVarietyKeys(query);
         ThrowUtils.throwIf(varietyKeys.isEmpty(), HttpsCodeEnum.NOT_FOUND_ERROR,
                 "尚未录入持仓，请先录入品种与持仓");
+        if (fullScope && !refresh && cacheVersion != null) {
+            Optional<EstimateBatchVO> cached = estimateCache.read(today, cacheVersion);
+            if (cached.isPresent()) {
+                EstimateBatchVO hit = cached.get();
+                LocalDate hitDate = hit.getDataDate() == null ? today : hit.getDataDate();
+                // 命中缓存也要记轨迹，否则一个交易时点内只有第一次请求留下点
+                recordTrack(hit, hitDate);
+                return hit;
+            }
+        }
         EstimateBatchVO result = estimateInChunks(varietyKeys, today);
         // 留存与缓存都按「行情所属交易日」记账，否则开盘前跑一次会拿昨日行情覆盖昨日留档
         LocalDate dataDate = result.getDataDate() == null ? today : result.getDataDate();
-        retainSnapshots(result, dataDate);
-        estimateCache.save(result, dataDate);
-        recordTrack(result, dataDate);
+        if (fullScope) {
+            estimateCache.save(result, dataDate, cacheVersion);
+            recordTrack(result, dataDate);
+        }
         return result;
     }
 
@@ -169,7 +177,7 @@ public class EstimateServiceImpl implements EstimateService {
      */
     @Override
     public EstimateTrackVO track(LocalDate tradeDate) {
-        LocalDate date = tradeDate == null ? LocalDate.now() : tradeDate;
+        LocalDate date = tradeDate == null ? fundClock.today() : tradeDate;
         EstimateTrack track = estimateTrackStore.read(date);
         EstimateTrackVO vo = new EstimateTrackVO();
         vo.setTradeDate(date);
@@ -189,28 +197,6 @@ public class EstimateServiceImpl implements EstimateService {
      */
     private void recordTrack(EstimateBatchVO result, LocalDate tradeDate) {
         estimateTrackStore.record(tradeDate, result.getOverallChange(), result.getEstimableCount());
-    }
-
-    /**
-     * 把本次输出的逐只结论留存，供晚间校准逐只对照
-     *
-     * @param result    预估总览
-     * @param tradeDate 预估所属交易日
-     */
-    private void retainSnapshots(EstimateBatchVO result, LocalDate tradeDate) {
-        List<EstimateVO> items = new ArrayList<>();
-        if (result.getItems() != null) {
-            items.addAll(result.getItems());
-        }
-        if (result.getUnavailableItems() != null) {
-            items.addAll(result.getUnavailableItems());
-        }
-        try {
-            estimateSnapshotService.saveBatch(items, tradeDate);
-        } catch (RuntimeException e) {
-            // 留存失败只是让晚间校准缺一条记录，不能让预估本身失败
-            log.warn("当日预估留存失败 日期={}：{}", tradeDate, e.getMessage());
-        }
     }
 
     /**
@@ -288,7 +274,7 @@ public class EstimateServiceImpl implements EstimateService {
         FundCatalog catalog = fundCatalogService.findByCode(variety.getVarietyCode());
         prepared.rawFundType = catalog == null ? null : catalog.getFundType();
         prepared.proxySymbol = benchmarkResolver.resolve(variety, prepared.rawFundType);
-        prepared.branch = preliminaryBranch(variety, prepared.proxySymbol, prepared.rawFundType);
+        prepared.branch = branchResolver.resolve(variety, prepared.proxySymbol, prepared.rawFundType);
         // 快照只为带出净值日期、持仓截止日与降级标记，取不到不影响指数类分支出数
         loadSnapshot(prepared, today);
         prepared.history = loadHistory(variety.getVarietyKey());
@@ -314,39 +300,6 @@ public class EstimateServiceImpl implements EstimateService {
             return Math.max(HISTORY_LOOKBACK_DAYS * 2, (int) Math.ceil(thresholds.getIndexBetaWindow() * 1.6));
         }
         return HISTORY_LOOKBACK_DAYS * 2;
-    }
-
-    /**
-     * 预判分支，与引擎内部规则保持一致，用于决定要不要取持仓
-     *
-     * @param variety     品种
-     * @param proxySymbol 代理标的
-     * @param rawFundType 原始类型
-     * @return 分支
-     */
-    private EstimateBranch preliminaryBranch(VarietyVO variety, String proxySymbol, String rawFundType) {
-        FundCategory category = variety.getCategory();
-        if (category == null || category == FundCategory.UNKNOWN) {
-            return EstimateBranch.UNAVAILABLE;
-        }
-        if (category == FundCategory.GOLD) {
-            return EstimateBranch.GOLD_PROXY;
-        }
-        if (category == FundCategory.BOND) {
-            return EstimateBranch.BOND_PROXY;
-        }
-        if (variety.getVarietyType() == com.lilac.enums.VarietyType.ETF) {
-            return EstimateBranch.INDEX_ONLY;
-        }
-        String rawType = rawFundType == null ? "" : rawFundType;
-        // ETF 联接的季报只有那只 ETF 与现金，个股加权必判覆盖率不足，与引擎同样改走指数直取
-        boolean linkFund = variety.getVarietyName() != null && variety.getVarietyName().contains("联接");
-        boolean dividendByIndex = category == FundCategory.DIVIDEND && linkFund;
-        if (rawType.startsWith("指数型") && (category != FundCategory.DIVIDEND || dividendByIndex)
-                && proxySymbol != null) {
-            return EstimateBranch.INDEX_ONLY;
-        }
-        return EstimateBranch.STOCK_WEIGHTED;
     }
 
     /**
@@ -376,8 +329,8 @@ public class EstimateServiceImpl implements EstimateService {
     private List<EstimateErrorVO> loadHistory(String varietyKey) {
         EstimateErrorQueryRequest query = new EstimateErrorQueryRequest();
         query.setVarietyKey(varietyKey);
-        query.setStartDate(LocalDate.now().minusDays(HISTORY_LOOKBACK_DAYS));
-        query.setEndDate(LocalDate.now());
+        query.setStartDate(fundClock.today().minusDays(HISTORY_LOOKBACK_DAYS));
+        query.setEndDate(fundClock.today());
         try {
             return estimateErrorService.listEstimateError(query);
         } catch (BusinessException e) {
@@ -564,6 +517,7 @@ public class EstimateServiceImpl implements EstimateService {
             return;
         }
         Map<String, BigDecimal> changes = new LinkedHashMap<>();
+        java.util.Set<LocalDate> dates = new java.util.HashSet<>();
         for (String code : thresholds.bondProxyCodeList()) {
             String symbol = BenchmarkResolver.symbolOf(code);
             if (symbol == null) {
@@ -574,28 +528,11 @@ public class EstimateServiceImpl implements EstimateService {
                 continue;
             }
             changes.put(symbol, quote.getChangePercent());
+            dates.add(quote.getTradeDate());
         }
         context.setBondProxyChanges(changes.isEmpty() ? null : changes);
-        // 多代理合成没有单一行情可借日期，这里把各代理的实际交易日带出去，供校准对齐全
-        context.setBondProxyQuoteDate(quoteDateOf(quotes, changes.keySet()));
-    }
-
-    /**
-     * 取各代理行情里最晚的交易日，全部不可用时返回 null
-     *
-     * @param quotes  全部行情
-     * @param symbols 代理标的完整代码
-     * @return 最晚交易日
-     */
-    private LocalDate quoteDateOf(Map<String, MarketQuote> quotes, java.util.Set<String> symbols) {
-        return symbols.stream()
-                .map(quotes::get)
-                .filter(java.util.Objects::nonNull)
-                .filter(MarketQuote::usable)
-                .map(MarketQuote::getTradeDate)
-                .filter(java.util.Objects::nonNull)
-                .max(LocalDate::compareTo)
-                .orElse(null);
+        context.setMixedBondProxyDates(dates.size() > 1);
+        context.setBondProxyQuoteDate(dates.stream().filter(java.util.Objects::nonNull).max(LocalDate::compareTo).orElse(null));
     }
 
     /**

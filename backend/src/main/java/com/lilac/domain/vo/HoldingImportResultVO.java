@@ -69,6 +69,21 @@ public class HoldingImportResultVO implements Serializable {
          */
         private String message;
 
+        /**
+         * 新入账的流水主键，字符串形式
+         */
+        private String changeId;
+
+        /**
+         * 对应的持仓批次主键，字符串形式；卖出为空
+         */
+        private String holdingId;
+
+        /**
+         * 本行替换掉的原手工流水主键
+         */
+        private List<String> replacedChangeIds = new ArrayList<>();
+
         private static final long serialVersionUID = 1L;
     }
 
