@@ -4,16 +4,16 @@ import com.lilac.adapter.model.FundNetWorthPoint;
 import com.lilac.domain.dto.estimate.CalibrationRequest;
 import com.lilac.domain.dto.estimate.EstimateErrorQueryRequest;
 import com.lilac.domain.dto.estimate.EstimateErrorSaveRequest;
-import com.lilac.domain.dto.holding.HoldingQueryRequest;
 import com.lilac.domain.dto.variety.VarietyQueryRequest;
 import com.lilac.domain.vo.CalibrationGapVO;
 import com.lilac.domain.vo.CalibrationItemVO;
 import com.lilac.domain.vo.CalibrationResultVO;
+import com.lilac.domain.vo.EstimateBatchVO;
 import com.lilac.domain.vo.EstimateErrorTrendVO;
 import com.lilac.domain.vo.EstimateErrorVO;
+import com.lilac.domain.vo.EstimateFormalBatchVO;
 import com.lilac.domain.vo.EstimateSnapshotVO;
 import com.lilac.domain.vo.GoldBetaRecordVO;
-import com.lilac.domain.vo.HoldingVO;
 import com.lilac.domain.vo.VarietyVO;
 import com.lilac.engine.CalibrationJudge;
 import com.lilac.engine.ErrorHistoryCalculator;
@@ -24,14 +24,14 @@ import com.lilac.engine.model.EstimateHistoryStats;
 import com.lilac.enums.EstimateBranch;
 import com.lilac.enums.EstimateTier;
 import com.lilac.enums.FundCategory;
-import com.lilac.enums.HoldingStatus;
 import com.lilac.service.EstimateCalibrationService;
 import com.lilac.service.EstimateErrorService;
+import com.lilac.service.EstimateFormalBatchService;
+import com.lilac.service.support.EstimateSnapshotScope;
 import com.lilac.service.EstimateGoldBetaService;
 import com.lilac.service.EstimateSnapshotService;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.FundSnapshotService;
-import com.lilac.service.HoldingService;
 import com.lilac.service.VarietyService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -45,6 +45,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 晚间校准业务实现，用当日实际净值反向检验白天预估，写误差历史并滚动判定档位
@@ -55,10 +56,14 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
 
     private static final int HISTORY_LOOKBACK_DAYS = 150;
     private static final int DEFAULT_TREND_DAYS = 30;
-    private static final String SOURCE_SNAPSHOT = "SNAPSHOT";
+    private static final String SOURCE_FORMAL = "FORMAL_BATCH";
+    private static final String SOURCE_LEGACY = "LEGACY_SNAPSHOT";
 
     @Resource
     private EstimateSnapshotService estimateSnapshotService;
+
+    @Resource
+    private EstimateFormalBatchService estimateFormalBatchService;
 
     @Resource
     private EstimateErrorService estimateErrorService;
@@ -71,9 +76,6 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
 
     @Resource
     private FundSnapshotService fundSnapshotService;
-
-    @Resource
-    private HoldingService holdingService;
 
     @Resource
     private VarietyService varietyService;
@@ -103,28 +105,135 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
     public CalibrationResultVO calibrate(CalibrationRequest request) {
         CalibrationRequest query = request == null ? new CalibrationRequest() : request;
         LocalDate tradeDate = query.getTradeDate() == null ? LocalDate.now() : query.getTradeDate();
-        Map<String, EstimateSnapshotVO> snapshots = snapshotMap(tradeDate);
-        List<VarietyVO> varieties = resolveVarieties(query, snapshots);
-        // 库内净值往往停在昨天的抓取时刻，不主动刷新会把「已公布但没抓」误报成「净值未公布」
-        int refreshed = refreshNetWorths(varieties);
-        List<CalibrationItemVO> items = new ArrayList<>();
+        EstimateFormalBatchVO formal = estimateFormalBatchService.find(tradeDate);
+        List<EstimateSnapshotVO> dayRows = estimateSnapshotService.listByDate(tradeDate);
+        Map<String, EstimateSnapshotVO> snapshots = new LinkedHashMap<>();
         List<CalibrationGapVO> gaps = new ArrayList<>();
-        int written = 0;
-        for (VarietyVO variety : varieties) {
+        java.util.Set<String> gapSignatures = new java.util.HashSet<>();
+        LinkedHashSet<String> requested = requestedKeys(query);
+        LinkedHashSet<String> batchKeys = formal == null ? new LinkedHashSet<>() : batchKeys(formal);
+        var estimableKeys = EstimateSnapshotScope.estimableKeys(formal);
+        Map<String, String> invalidExpected = new LinkedHashMap<>();
+        if (formal != null) {
+            for (EstimateSnapshotVO row : estimateSnapshotService.listByBatch(formal.getId())) {
+                boolean sameDate = tradeDate.equals(row.getTradeDate());
+                boolean sameBatch = formal.getId() != null && formal.getId().equals(row.getBatchId());
+                boolean expectedKey = row.getVarietyKey() != null && batchKeys.contains(row.getVarietyKey());
+                if (sameDate && sameBatch && expectedKey) {
+                    if (!snapshots.containsKey(row.getVarietyKey())) {
+                        snapshots.put(row.getVarietyKey(), row);
+                    } else {
+                        String reason = "同批次同品种存在重复快照，保留首条并记录异常";
+                        if (gapSignatures.add(row.getVarietyKey() + "|" + reason)) {
+                            gaps.add(gapOfKey(row.getVarietyKey(), reason));
+                        }
+                    }
+                    continue;
+                }
+                String reason = !sameDate || !sameBatch
+                        ? "快照交易日或批次ID与正式批次不一致，已排除"
+                        : !expectedKey ? "同批次快照多出名单外品种，已排除" : "快照无法归属正式名单";
+                if (expectedKey && !snapshots.containsKey(row.getVarietyKey())) {
+                    invalidExpected.putIfAbsent(row.getVarietyKey(), reason);
+                } else if (gapSignatures.add(row.getVarietyKey() + "|" + reason)) {
+                    gaps.add(gapOfKey(row.getVarietyKey(), reason));
+                }
+            }
+            for (EstimateSnapshotVO row : dayRows) {
+                if (formal.getId() != null && formal.getId().equals(row.getBatchId())) {
+                    continue;
+                }
+                String reason = row.getBatchId() == null
+                        ? "同日存在无批次旧版快照，不属于当前正式批次，已排除"
+                        : "同日存在其他批次快照，批次ID=" + row.getBatchId() + "，与正式批次不一致，已排除";
+                if (gapSignatures.add(row.getVarietyKey() + "|" + reason)) {
+                    gaps.add(gapOfKey(row.getVarietyKey(), reason));
+                }
+            }
+        } else {
+            for (EstimateSnapshotVO row : dayRows) {
+                if (row.getBatchId() != null) {
+                    String reason = "快照标记批次ID=" + row.getBatchId()
+                            + "，但该交易日无正式批次，关联缺失，请核查恢复结果；不按旧版路径校准";
+                    if (gapSignatures.add(row.getVarietyKey() + "|" + reason)) {
+                        gaps.add(gapOfKey(row.getVarietyKey(), reason));
+                    }
+                } else if (row.getVarietyKey() != null && tradeDate.equals(row.getTradeDate())) {
+                    snapshots.put(row.getVarietyKey(), row);
+                }
+            }
+        }
+        LinkedHashSet<String> keys;
+        if (formal != null && !requested.isEmpty()) {
+            keys = new LinkedHashSet<>(requested);
+            keys.retainAll(batchKeys);
+            for (String key : requested) {
+                if (!batchKeys.contains(key)) {
+                    gaps.add(gapOfKey(key, "指定品种不在该正式批次名单中，未参与本次校准"));
+                }
+            }
+        } else if (formal != null) {
+            keys = batchKeys;
+        } else {
+            if (requested.isEmpty()) {
+                keys = new LinkedHashSet<>(snapshots.keySet());
+            } else {
+                keys = new LinkedHashSet<>(requested);
+                keys.retainAll(snapshots.keySet());
+                for (String key : requested) {
+                    if (!snapshots.containsKey(key)
+                            && gaps.stream().noneMatch(gap -> key.equals(gap.getVarietyKey()))) {
+                        gaps.add(gapOfKey(key, "指定品种的预估留存缺失或不在该交易日确认的旧版无批次留存名单中，未参与校准"));
+                    }
+                }
+            }
+        }
+        List<VarietyVO> varieties = new ArrayList<>();
+        Map<String, VarietyVO> varietyByKey = new LinkedHashMap<>();
+        for (String key : keys) {
+            VarietyVO variety = findVariety(key);
+            if (variety != null) {
+                varieties.add(variety);
+                varietyByKey.put(key, variety);
+            }
+        }
+        // 库内净值往往停在昨天的抓取时刻，不主动刷新会把「已公布但没抓」误报成「净值未公布」
+        boolean previewOnly = Boolean.TRUE.equals(query.getPreviewOnly());
+        List<VarietyVO> refreshable = varieties.stream().filter(variety -> {
             EstimateSnapshotVO snapshot = snapshots.get(variety.getVarietyKey());
-            BigDecimal actual = actualChange(variety.getVarietyCode(), tradeDate);
-            if (actual == null) {
-                gaps.add(gap(variety, gapReasonOf(variety.getVarietyCode(), tradeDate)));
+            return snapshot != null && !Boolean.FALSE.equals(snapshot.getEvaluable())
+                    && (formal == null || estimableKeys.contains(variety.getVarietyKey()))
+                    && EstimateSnapshotScope.alignmentIssue(snapshot, tradeDate) == null;
+        }).toList();
+        int refreshed = previewOnly ? 0 : refreshNetWorths(refreshable);
+        List<CalibrationItemVO> items = new ArrayList<>();
+        int written = 0;
+        for (String key : keys) {
+            VarietyVO variety = varietyByKey.get(key);
+            if (variety == null) {
+                gaps.add(gapOfKey(key, "该基金已从品种表移除，正式批次留存不能静默丢弃"));
                 continue;
             }
+            EstimateSnapshotVO snapshot = snapshots.get(key);
             if (snapshot == null) {
-                gaps.add(gap(variety, "当日预估留存缺失，无法核对，请确认白天已跑过预估"));
+                String invalidReason = invalidExpected.get(key);
+                gaps.add(gap(variety, invalidReason == null ? "正式批次逐只预估留存缺失，无法核对" : invalidReason));
                 continue;
             }
-            String misaligned = alignmentIssue(snapshot, tradeDate);
+            if (Boolean.FALSE.equals(snapshot.getEvaluable()) || (formal != null && !estimableKeys.contains(key))) {
+                String reason = snapshot.getUnavailableReason() == null ? "" : "：" + snapshot.getUnavailableReason();
+                gaps.add(gap(variety, "正式批次当时不可预估" + reason));
+                continue;
+            }
+            String misaligned = EstimateSnapshotScope.alignmentIssue(snapshot, tradeDate);
             if (misaligned != null) {
                 // 留存写于交易日之后，说明预估用的行情与当日净值不对应，宁可报缺口也不产出假误差
                 gaps.add(gap(variety, misaligned));
+                continue;
+            }
+            BigDecimal actual = actualChange(variety.getVarietyCode(), tradeDate);
+            if (actual == null) {
+                gaps.add(gap(variety, gapReasonOf(variety.getVarietyCode(), tradeDate, previewOnly)));
                 continue;
             }
             CalibrationItemVO item = calibrateOne(variety, snapshot, actual);
@@ -132,12 +241,20 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
                 gaps.add(gap(variety, "当时未给出任何可对照输出，不参与误差统计"));
                 continue;
             }
+            item.setEstimateSource(formal == null ? SOURCE_LEGACY : SOURCE_FORMAL);
+            item.setBatchId(snapshot.getBatchId());
+            item.setSnapshotId(snapshot.getId());
+            if (formal == null) {
+                item.getRemarks().add("旧版无批次预估留存，按历史复盘路径核对，来源不可追溯");
+            }
             // 先把滚动档位定下来再落库，误差表里的档位才是校准后的结论
             fillRolling(item, variety.getVarietyKey(), tradeDate);
-            if (estimateErrorService.saveEstimateError(errorRequest(item))) {
-                written++;
+            if (!previewOnly) {
+                if (estimateErrorService.saveEstimateError(errorRequest(item))) {
+                    written++;
+                }
+                recordGoldBeta(variety, snapshot, tradeDate);
             }
-            recordGoldBeta(variety, snapshot, tradeDate);
             items.add(item);
         }
         items.sort((left, right) -> Boolean.compare(Boolean.TRUE.equals(right.getOverThreshold()),
@@ -157,8 +274,7 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
         if (!gaps.isEmpty()) {
             result.setNotice("有 " + gaps.size() + " 只未能校准，已逐只说明原因，未参与误差统计");
         } else if (items.isEmpty()) {
-            // 既无持仓也无当日留存时必须说清，否则页面会显示成「校准成功但什么也没有」
-            result.setNotice("本次没有可校准的基金：未指定基金、无持有中持仓、当日也无预估留存");
+            result.setNotice("本次没有可校准的基金：当日没有可归属的预估留存");
         }
         result.setNetWorthRefreshed(refreshed);
         log.info("晚间校准完成 日期={} 已校准 {} 只 超阈值 {} 只 未校准 {} 只 刷新净值 {} 只",
@@ -197,13 +313,16 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
      * @param tradeDate 待校准交易日
      * @return 原因文字
      */
-    private String gapReasonOf(String fundCode, LocalDate tradeDate) {
+    private String gapReasonOf(String fundCode, LocalDate tradeDate, boolean previewOnly) {
         LocalDate latest = latestNetWorthDate(fundCode);
         if (latest == null) {
             return "该基金没有任何净值记录，请先到持仓总览刷新一次净值";
         }
         if (latest.equals(tradeDate)) {
             return "当日净值已入库但缺涨跌幅字段，无法计算实际涨跌，请稍后重跑";
+        }
+        if (previewOnly) {
+            return "本地缺少该交易日净值（库里最新为 " + latest + "），历史正文保留缺口";
         }
         return "当日净值未公布（库里最新为 " + latest + "），已尝试主动刷新仍未取到；"
                 + "上游公布后重跑校准即可自动补上";
@@ -274,39 +393,6 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
     }
 
     /**
-     * 检查留存的行情日期是否与待校准交易日对得上，返回 null 表示可以校准
-     *
-     * @param snapshot  当日预估留存，已按交易日筛出
-     * @param tradeDate 待校准交易日
-     * @return 不对齐的原因，对齐时返回 null
-     */
-    private String alignmentIssue(EstimateSnapshotVO snapshot, LocalDate tradeDate) {
-        LocalDate quoteDate = snapshot.getQuoteDate();
-        if (quoteDate == null || !quoteDate.isBefore(tradeDate)) {
-            return null;
-        }
-        if (isMultiProxyBond(snapshot)) {
-            // 债券多代理曾经把净值日写进 quoteDate，那个值本来就不代表行情日期，
-            // 拿它判「行情未更新」会把这批基金永久排除在校准之外
-            return null;
-        }
-        // 行情停在更早的交易日，预估算的是那天的涨跌，拿它比当日净值必然是假误差
-        return "留存行情日期为 " + quoteDate + "，早于校准日 " + tradeDate
-                + "（行情未更新），预估与当日净值不对应，已跳过";
-    }
-
-    /**
-     * 判断该留存是否属于债券多代理分支，这类留存的 quoteDate 不代表真实行情日期
-     *
-     * @param snapshot 当日预估留存
-     * @return 债券多代理返回 true
-     */
-    private boolean isMultiProxyBond(EstimateSnapshotVO snapshot) {
-        return snapshot.getBranch() == EstimateBranch.BOND_PROXY
-                && snapshot.getCategory() == FundCategory.BOND;
-    }
-
-    /**
      * 校准单只基金，返回 null 表示这一只没有可对照的输出
      *
      * @param variety  品种
@@ -344,7 +430,6 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
         item.setIntervalWidth(verdict.getIntervalWidth());
         item.setHoldingCutoffDate(snapshot.getHoldingCutoffDate());
         item.setHoldingDisclosureDate(snapshot.getHoldingDisclosureDate());
-        item.setEstimateSource(SOURCE_SNAPSHOT);
         item.setBeta(snapshot.getBeta());
         item.setRho(snapshot.getRho());
         item.setResidualP90(snapshot.getResidualP90());
@@ -471,54 +556,60 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
     }
 
     /**
-     * 取该交易日全部预估留存，按品种业务主键索引
+     * 取显式指定的校准品种主键
      *
-     * @param tradeDate 交易日
-     * @return 留存映射
+     * @param request 校准请求
+     * @return 去重后的主键
      */
-    private Map<String, EstimateSnapshotVO> snapshotMap(LocalDate tradeDate) {
-        Map<String, EstimateSnapshotVO> map = new LinkedHashMap<>();
-        for (EstimateSnapshotVO snapshot : estimateSnapshotService.listByDate(tradeDate)) {
-            map.put(snapshot.getVarietyKey(), snapshot);
-        }
-        return map;
-    }
-
-    /**
-     * 解析本次要校准的基金，指定了列表就按列表，否则按全部持有中的持仓
-     *
-     * @param request   校准请求
-     * @param snapshots 当日留存
-     * @return 品种列表
-     */
-    private List<VarietyVO> resolveVarieties(CalibrationRequest request, Map<String, EstimateSnapshotVO> snapshots) {
+    private LinkedHashSet<String> requestedKeys(CalibrationRequest request) {
         LinkedHashSet<String> keys = new LinkedHashSet<>();
         if (request.getVarietyKeys() != null && !request.getVarietyKeys().isEmpty()) {
             request.getVarietyKeys().stream()
                     .filter(key -> key != null && !key.isBlank())
                     .map(String::trim)
                     .forEach(keys::add);
-        } else {
-            HoldingQueryRequest holdingQuery = new HoldingQueryRequest();
-            holdingQuery.setStatus(HoldingStatus.HOLDING);
-            for (HoldingVO holding : holdingService.listHolding(holdingQuery)) {
-                if (holding.getVarietyKey() != null && !holding.getVarietyKey().isBlank()) {
-                    keys.add(holding.getVarietyKey());
-                }
-            }
         }
-        if (keys.isEmpty()) {
-            // 未录持仓时按当日留存回退，保证校准不会因为持仓为空而什么都不做
-            keys.addAll(snapshots.keySet());
+        return keys;
+    }
+
+    /**
+     * 取正式批次固定的全部基金名单，含当时不可预估项
+     *
+     * @param formal 正式批次
+     * @return 批次名单
+     */
+    private LinkedHashSet<String> batchKeys(EstimateFormalBatchVO formal) {
+        LinkedHashSet<String> keys = new LinkedHashSet<>();
+        EstimateBatchVO estimate = formal == null ? null : formal.getEstimate();
+        if (estimate == null) {
+            return keys;
         }
-        List<VarietyVO> varieties = new ArrayList<>(keys.size());
-        for (String key : keys) {
-            VarietyVO variety = findVariety(key);
-            if (variety != null) {
-                varieties.add(variety);
-            }
+        if (estimate.getItems() != null) {
+            estimate.getItems().stream().map(com.lilac.domain.vo.EstimateVO::getVarietyKey)
+                    .filter(key -> key != null && !key.isBlank()).forEach(keys::add);
         }
-        return varieties;
+        if (estimate.getUnavailableItems() != null) {
+            estimate.getUnavailableItems().stream().map(com.lilac.domain.vo.EstimateVO::getVarietyKey)
+                    .filter(key -> key != null && !key.isBlank()).forEach(keys::add);
+        }
+        return keys;
+    }
+
+    /**
+     * 按业务主键构造缺口说明，品种已移除时仍保留可读代码
+     *
+     * @param varietyKey 品种业务主键
+     * @param reason     缺口原因
+     * @return 缺口
+     */
+    private CalibrationGapVO gapOfKey(String varietyKey, String reason) {
+        CalibrationGapVO gap = new CalibrationGapVO();
+        gap.setVarietyKey(varietyKey);
+        int split = varietyKey == null ? -1 : varietyKey.indexOf(':');
+        gap.setVarietyCode(split >= 0 ? varietyKey.substring(split + 1) : varietyKey);
+        gap.setVarietyName(varietyKey);
+        gap.setReason(reason);
+        return gap;
     }
 
     /**
@@ -621,6 +712,8 @@ public class EstimateCalibrationServiceImpl implements EstimateCalibrationServic
         request.setHoldingDisclosureDate(item.getHoldingDisclosureDate());
         request.setOutputTier(item.getRollingTier() == null ? null : item.getRollingTier().name());
         request.setEstimateSource(item.getEstimateSource());
+        request.setBatchId(item.getBatchId());
+        request.setSnapshotId(item.getSnapshotId());
         return request;
     }
 

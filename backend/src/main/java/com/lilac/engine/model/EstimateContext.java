@@ -75,6 +75,9 @@ public class EstimateContext {
      */
     private java.time.LocalDate bondProxyQuoteDate;
 
+    /** 多代理输入包含不同交易日或部分日期缺失 */
+    private boolean mixedBondProxyDates;
+
     /**
      * 代理标的 α 与 β 回归结果，仅指数直取分支使用；为 null 表示直接沿用代理涨跌
      */

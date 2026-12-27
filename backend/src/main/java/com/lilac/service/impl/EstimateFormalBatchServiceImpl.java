@@ -13,19 +13,22 @@ import com.lilac.mapper.EstimateFormalBatchMapper;
 import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.EstimateService;
 import com.lilac.service.EstimateSnapshotService;
+import com.lilac.task.FormalTaskPolicy;
 import com.lilac.utils.ThrowUtils;
 import com.mybatisflex.core.query.QueryWrapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 正式预估批次实现，重算结果、留存与发送追踪共用同一批次
@@ -46,8 +49,27 @@ public class EstimateFormalBatchServiceImpl implements EstimateFormalBatchServic
     @Resource
     private FundClock fundClock;
 
+    @Resource
+    private FormalTaskPolicy formalTaskPolicy;
+
+    @Resource
+    private TransactionTemplate transactionTemplate;
+
+    private static final int LOCK_STRIPES = 64;
+
+    private final ReentrantLock[] prepareLocks = new ReentrantLock[LOCK_STRIPES];
+
     @Value("${fund.estimate.formal-cutoff:15:00}")
     private String cutoffText;
+
+    /**
+     * 初始化固定分段锁，避免按等待队列回收锁产生替换竞态
+     */
+    public EstimateFormalBatchServiceImpl() {
+        for (int i = 0; i < prepareLocks.length; i++) {
+            prepareLocks[i] = new ReentrantLock();
+        }
+    }
 
     /**
      * 准备正式批次，已有批次直接复用，不存在时强制重算并在同一事务留存
@@ -56,9 +78,37 @@ public class EstimateFormalBatchServiceImpl implements EstimateFormalBatchServic
      * @return 正式批次与固定结果
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public EstimateFormalBatchVO prepare(LocalDate tradeDate) {
-        ThrowUtils.throwIf(tradeDate == null, HttpsCodeEnum.PARAMS_ERROR, "正式预估交易日不能为空");
+        ReentrantLock lock = prepareLocks[Math.floorMod(tradeDate.hashCode(), LOCK_STRIPES)];
+        lock.lock();
+        try {
+            formalTaskPolicy.assertCanPrepare(tradeDate);
+            EstimateFormalBatch existing = findByTradeDate(tradeDate);
+            if (existing != null) {
+                return toVO(existing, Boolean.TRUE);
+            }
+            try {
+                return transactionTemplate.execute(status -> prepareInTransaction(tradeDate));
+            } catch (DataIntegrityViolationException e) {
+                EstimateFormalBatch raced = findByTradeDate(tradeDate);
+                if (raced != null) {
+                    log.info("并发准备正式批次命中已有结果，复用批次={} 交易日={}", raced.getId(), tradeDate);
+                    return toVO(raced, Boolean.TRUE);
+                }
+                throw e;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * 在事务内重查批次后计算、固定结果与逐只快照
+     *
+     * @param tradeDate 交易日
+     * @return 新建批次视图
+     */
+    private EstimateFormalBatchVO prepareInTransaction(LocalDate tradeDate) {
         EstimateFormalBatch existing = findByTradeDate(tradeDate);
         if (existing != null) {
             return toVO(existing, Boolean.TRUE);
@@ -190,7 +240,12 @@ public class EstimateFormalBatchServiceImpl implements EstimateFormalBatchServic
         vo.setComputedAt(batch.getComputedAt());
         vo.setDataDate(batch.getDataDate());
         vo.setAfterClose(batch.getAfterClose());
-        vo.setEstimate(JSONUtil.toBean(batch.getResultJson(), EstimateBatchVO.class));
+        EstimateBatchVO estimate = JSONUtil.toBean(batch.getResultJson(), EstimateBatchVO.class);
+        if (estimate != null) {
+            estimate.setAfterClose(batch.getAfterClose());
+            estimate.setComputedAt(batch.getComputedAt());
+        }
+        vo.setEstimate(estimate);
         vo.setReused(reused);
         vo.setSendStatus(batch.getSendStatus());
         vo.setAttemptCount(batch.getAttemptCount());

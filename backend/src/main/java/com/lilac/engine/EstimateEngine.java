@@ -235,12 +235,26 @@ public class EstimateEngine {
             unavailable(outcome, QUOTE_MISSING, context.getProxyUnavailableReason());
             return;
         }
+        if (multiModel != null) {
+            if (context.isMixedBondProxyDates()) {
+                outcome.setQuoteDateSource("BOND_PROXY_MIXED_DATES");
+            } else if (context.getBondProxyQuoteDate() != null) {
+                outcome.setQuoteDateSource("BOND_MULTI_PROXY");
+            } else if (quote != null && quote.getTradeDate() != null) {
+                outcome.setQuoteDateSource("BOND_SINGLE_PROXY_FALLBACK");
+            } else {
+                outcome.setQuoteDateSource("BOND_NAV_DATE_FALLBACK");
+            }
+        } else {
+            outcome.setQuoteDateSource("BOND_SINGLE_PROXY");
+        }
         EstimateHistoryStats stats = stats(context);
         outcome.setTier(tierResolver.resolve(outcome.getCategory(), stats, recentStats(context),
                 context.getPreviousTier(), thresholds));
         outcome.setConfidence(confidenceResolver.resolve(HUNDRED, stats, context.isDegraded(), thresholds));
         // 多代理时每个代理都有当日行情，取其中最新交易日；取不到才退回净值日，绝不用一枚错的口径
-        outcome.setQuoteDate(multiModel == null ? quote.getTradeDate() : latestProxyDate(context, quote));        outcome.setRealtime(multiModel == null ? quote.getRealtime() : Boolean.FALSE);
+        outcome.setQuoteDate(multiModel == null ? quote.getTradeDate() : latestProxyDate(context, quote));
+        outcome.setRealtime(multiModel == null ? quote.getRealtime() : Boolean.FALSE);
         // 债券分支用整只基金作单位，覆盖率按满额给出
         outcome.setCoverage(HUNDRED);
         fillSnapshotDates(context, outcome);

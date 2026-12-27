@@ -177,6 +177,12 @@ class EstimateCalibrationIntegrationTest {
         saveVariety("OF:990003", VarietyType.OF, "990003", "招商产业债券A", FundCategory.BOND);
         saveNetWorth("990003", DAY1, "0.20", "0.02");
         saveSnapshot("OF:990003", DAY1, "BOND", "BOND_PROXY", "A", "0.20", null, null, null);
+        EstimateSnapshot bondRow = estimateSnapshotMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(EstimateSnapshot::getVarietyKey, "OF:990003")
+                .eq(EstimateSnapshot::getTradeDate, DAY1));
+        bondRow.setQuoteDate(DAY1);
+        bondRow.setQuoteDateSource("BOND_SINGLE_PROXY");
+        estimateSnapshotMapper.update(bondRow);
 
         CalibrationResultVO result = calibrationService.calibrate(requestOf(DAY1));
 
@@ -396,6 +402,57 @@ class EstimateCalibrationIntegrationTest {
     }
 
     /**
+     * 无正式批次但快照引用非空批次 ID 时按关联缺失处理，不冒充旧版留存
+     */
+    @Test
+    @DisplayName("孤立批次引用提示恢复核查且不参与校准")
+    void orphanBatchReferenceGoesToGap() {
+        saveVariety("OF:990013", VarietyType.OF, "990013", "孤立批次关联测试基金", FundCategory.STOCK);
+        saveNetWorth("990013", DAY2, "0.50", "0.60");
+        saveSnapshot("OF:990013", DAY2, "STOCK", "INDEX_ONLY", "A", "0.50", null, null, null);
+        EstimateSnapshot row = estimateSnapshotMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(EstimateSnapshot::getVarietyKey, "OF:990013")
+                .eq(EstimateSnapshot::getTradeDate, DAY2));
+        row.setBatchId(987654321L);
+        estimateSnapshotMapper.update(row);
+        CalibrationRequest request = requestOf(DAY2);
+        request.setVarietyKeys(List.of("OF:990013"));
+
+        CalibrationResultVO result = calibrationService.calibrate(request);
+
+        assertThat(result.getCalibratedCount()).isZero();
+        assertThat(result.getItems()).isEmpty();
+        assertThat(result.getGaps()).hasSize(1);
+        assertThat(result.getGaps().get(0).getReason())
+                .contains("关联缺失").contains("987654321").contains("不按旧版路径");
+        assertThat(estimateErrorService.listEstimateError(new EstimateErrorQueryRequest())).isEmpty();
+    }
+
+    /**
+     * 同一交易日重复校准覆盖原误差记录，不因重跑重复累计来源行数
+     */
+    @Test
+    @DisplayName("重复校准同一交易日不重复累计误差")
+    void repeatedCalibrationUpsertsSameDayError() {
+        saveVariety("OF:990014", VarietyType.OF, "990014", "重复校准测试基金", FundCategory.STOCK);
+        saveNetWorth("990014", DAY2, "0.50", "0.60");
+        saveSnapshot("OF:990014", DAY2, "STOCK", "INDEX_ONLY", "A", "0.50", null, null, null);
+        CalibrationRequest first = requestOf(DAY2);
+        first.setVarietyKeys(List.of("OF:990014"));
+        CalibrationResultVO firstResult = calibrationService.calibrate(first);
+        String firstId = estimateErrorService.listEstimateError(new EstimateErrorQueryRequest()).get(0).getId() + "";
+
+        CalibrationResultVO secondResult = calibrationService.calibrate(first);
+
+        var rows = estimateErrorService.listEstimateError(new EstimateErrorQueryRequest());
+        assertThat(firstResult.getCalibratedCount()).isEqualTo(1);
+        assertThat(secondResult.getCalibratedCount()).isEqualTo(1);
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).getVarietyKey()).isEqualTo("OF:990014");
+        assertThat(rows.get(0).getId().toString()).isEqualTo(firstId);
+    }
+
+    /**
      * 留存的行情日期早于校准日时不产出误差，避免拿昨日行情算出的预估去比今日净值
      */
     @Test
@@ -455,12 +512,68 @@ class EstimateCalibrationIntegrationTest {
                 .eq(EstimateSnapshot::getTradeDate, DAY2));
         // 旧口径写进去的是净值日（前一天）
         row.setQuoteDate(DAY1);
+        row.setQuoteDateSource("BOND_NAV_DATE_FALLBACK");
         estimateSnapshotMapper.update(row);
 
         CalibrationResultVO result = calibrationService.calibrate(requestOf(DAY2));
 
         assertThat(result.getCalibratedCount()).isEqualTo(1);
         assertThat(result.getGaps()).isEmpty();
+    }
+
+    /**
+     * 单代理与新多代理实际行情日必须等于校准日，缺日期或旧未知来源按缺口处理
+     */
+    @Test
+    @DisplayName("债券代理行情日期来源与准确性校验")
+    void bondProxyQuoteDateSourceMustBeReliable() {
+        int index = 0;
+        for (String source : List.of("BOND_SINGLE_PROXY", "BOND_MULTI_PROXY",
+                "BOND_SINGLE_PROXY_FALLBACK")) {
+            for (Integer offset : java.util.Arrays.asList(-1, 0, 1, null)) {
+                String key = "OF:9907" + String.format("%02d", index);
+                String code = "9907" + String.format("%02d", index);
+                saveVariety(key, VarietyType.OF, code, "债券日期校验" + index, FundCategory.BOND);
+                saveNetWorth(code, DAY2, "0.10", "0.20");
+                saveSnapshot(key, DAY2, "BOND", "BOND_PROXY", "A", "-0.11", null, null, null);
+                EstimateSnapshot row = estimateSnapshotMapper.selectOneByQuery(QueryWrapper.create()
+                        .eq(EstimateSnapshot::getVarietyKey, key)
+                        .eq(EstimateSnapshot::getTradeDate, DAY2));
+                row.setQuoteDate(offset == null ? null : DAY2.plusDays(offset));
+                row.setQuoteDateSource(source);
+                estimateSnapshotMapper.update(row);
+                CalibrationRequest request = new CalibrationRequest();
+                request.setTradeDate(DAY2);
+                request.setVarietyKeys(List.of(key));
+
+                CalibrationResultVO result = calibrationService.calibrate(request);
+
+                if (offset != null && offset == 0) {
+                    assertThat(result.getCalibratedCount()).as(source + "=" + offset).isEqualTo(1);
+                } else {
+                    assertThat(result.getCalibratedCount()).as(source + "=" + offset).isZero();
+                    assertThat(result.getGaps()).hasSize(1);
+                    assertThat(result.getGaps().get(0).getReason())
+                            .contains(offset == null ? "缺少行情日期" : "不对应");
+                }
+                index++;
+            }
+        }
+        saveVariety("OF:990799", VarietyType.OF, "990799", "旧来源未知债券", FundCategory.BOND);
+        saveNetWorth("990799", DAY2, "0.10", "0.20");
+        saveSnapshot("OF:990799", DAY2, "BOND", "BOND_PROXY", "A", "-0.11", null, null, null);
+        EstimateSnapshot legacy = estimateSnapshotMapper.selectOneByQuery(QueryWrapper.create()
+                .eq(EstimateSnapshot::getVarietyKey, "OF:990799")
+                .eq(EstimateSnapshot::getTradeDate, DAY2));
+        legacy.setQuoteDate(DAY1);
+        legacy.setQuoteDateSource(null);
+        estimateSnapshotMapper.update(legacy);
+        CalibrationRequest legacyRequest = new CalibrationRequest();
+        legacyRequest.setTradeDate(DAY2);
+        legacyRequest.setVarietyKeys(List.of("OF:990799"));
+        CalibrationResultVO legacyResult = calibrationService.calibrate(legacyRequest);
+        assertThat(legacyResult.getCalibratedCount()).isZero();
+        assertThat(legacyResult.getGaps().get(0).getReason()).contains("缺少行情来源证据");
     }
 
     /**

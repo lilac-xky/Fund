@@ -41,7 +41,7 @@ public final class RedisKeys {
     public static final String ESTIMATE = "fund:estimate:";
 
     /**
-     * 全量预估缓存前缀，结构 fund:estimate:full:{日期}
+     * 全量预估缓存前缀，结构 fund:estimate:full:{版本}:{日期}
      */
     public static final String ESTIMATE_FULL = ESTIMATE + "full:";
 
@@ -66,11 +66,12 @@ public final class RedisKeys {
     /**
      * 拼接当日全量预估结果 key
      *
+     * @param version   缓存版本
      * @param tradeDate 数据日期，如 2026-10-28
      * @return 缓存 key
      */
-    public static String estimateKey(String tradeDate) {
-        return ESTIMATE_FULL + tradeDate;
+    public static String estimateKey(String version, String tradeDate) {
+        return ESTIMATE_FULL + version + ":" + tradeDate;
     }
 
     /**

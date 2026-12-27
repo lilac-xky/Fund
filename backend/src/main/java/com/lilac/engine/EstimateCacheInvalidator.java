@@ -20,7 +20,7 @@ public class EstimateCacheInvalidator {
     public void invalidateAfterCommit() {
         if (!TransactionSynchronizationManager.isSynchronizationActive()
                 || !TransactionSynchronizationManager.isActualTransactionActive()) {
-            estimateCache.evictAll();
+            estimateCache.advanceVersion();
             return;
         }
         if (TransactionSynchronizationManager.hasResource(this)) {
@@ -34,7 +34,7 @@ public class EstimateCacheInvalidator {
              */
             @Override
             public void afterCommit() {
-                estimateCache.evictAll();
+                estimateCache.advanceVersion();
             }
 
             /**

@@ -56,7 +56,7 @@ class EstimateCacheInvalidatorTest {
         verifyNoInteractions(estimateCache);
         synchronizations.forEach(TransactionSynchronization::afterCommit);
         synchronizations.forEach(item -> item.afterCompletion(TransactionSynchronization.STATUS_COMMITTED));
-        verify(estimateCache, times(1)).evictAll();
+        verify(estimateCache, times(1)).advanceVersion();
     }
 
     /**
@@ -82,7 +82,7 @@ class EstimateCacheInvalidatorTest {
     void evictsImmediatelyWithoutTransaction() {
         invalidator.invalidateAfterCommit();
 
-        verify(estimateCache).evictAll();
+        verify(estimateCache).advanceVersion();
     }
 
     /**

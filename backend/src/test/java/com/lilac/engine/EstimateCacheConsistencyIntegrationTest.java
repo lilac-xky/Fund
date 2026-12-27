@@ -37,6 +37,10 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -56,6 +60,9 @@ class EstimateCacheConsistencyIntegrationTest {
 
     @Autowired
     private EstimateCache estimateCache;
+
+    @Autowired
+    private TransactionTemplate transactionTemplate;
 
     @Autowired
     private VarietyService varietyService;
@@ -119,19 +126,80 @@ class EstimateCacheConsistencyIntegrationTest {
         EstimateBatchVO before = estimateService.estimateBatch(full);
         assertThat(before.getItems()).extracting(EstimateVO::getVarietyKey)
                 .containsExactlyInAnyOrder(KEY_A, KEY_B);
-        assertThat(estimateCache.read(LocalDate.now())).isPresent();
+        String versionBefore = estimateCache.currentVersion();
+        assertThat(estimateCache.read(LocalDate.now(), versionBefore)).isPresent();
 
         HoldingSellRequest sell = new HoldingSellRequest();
         sell.setVarietyKey(KEY_A);
         sell.setShares(new BigDecimal("1000"));
         holdingService.sell(sell);
 
-        assertThat(estimateCache.read(LocalDate.now())).isEmpty();
+        String versionAfter = estimateCache.currentVersion();
+        assertThat(versionAfter).isNotEqualTo(versionBefore);
+        assertThat(estimateCache.read(LocalDate.now(), versionAfter)).isEmpty();
         EstimateBatchVO after = estimateService.estimateBatch(full);
         assertThat(after.getRequested()).isEqualTo(before.getRequested() - 1);
         assertThat(after.getItems()).extracting(EstimateVO::getVarietyKey)
                 .contains(KEY_B)
                 .doesNotContain(KEY_A);
+    }
+
+    /**
+     * 模拟真实旧请求暂停取价，持仓提交与新结果写入后旧请求才恢复
+     */
+    @Test
+    void lateWriterCannotOverwriteCurrentVersion() throws Exception {
+        LocalDate today = LocalDate.now();
+        Map<String, MarketQuote> quotes = Map.of(
+                "sz159991", quoteOf("sz159991", "1.10", today),
+                "sz159992", quoteOf("sz159992", "-0.35", today));
+        CountDownLatch oldRequestPaused = new CountDownLatch(1);
+        CountDownLatch resumeOldRequest = new CountDownLatch(1);
+        when(marketQuoteAdapter.quotes(anyList())).thenAnswer(invocation -> {
+            if (invocation.<List<?>>getArgument(0).size() == 2) {
+                oldRequestPaused.countDown();
+                if (!resumeOldRequest.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("旧请求未获准恢复");
+                }
+            }
+            return quotes;
+        });
+
+        String oldVersion = estimateCache.currentVersion();
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var old = executor.submit(() -> estimateService.estimateBatch(null));
+            try {
+                assertThat(oldRequestPaused.await(10, TimeUnit.SECONDS)).isTrue();
+                HoldingSellRequest sell = new HoldingSellRequest();
+                sell.setVarietyKey(KEY_A);
+                sell.setShares(new BigDecimal("1000"));
+                holdingService.sell(sell);
+                assertThat(estimateCache.currentVersion()).isNotEqualTo(oldVersion);
+                assertThat(estimateService.estimateBatch(null).getItems()).extracting(EstimateVO::getVarietyKey)
+                        .containsExactly(KEY_B);
+            } finally {
+                resumeOldRequest.countDown();
+            }
+            assertThat(old.get(10, TimeUnit.SECONDS).getItems()).extracting(EstimateVO::getVarietyKey)
+                    .containsExactlyInAnyOrder(KEY_A, KEY_B);
+        }
+        assertThat(estimateService.estimateBatch(null).getItems()).extracting(EstimateVO::getVarietyKey)
+                .containsExactly(KEY_B);
+    }
+
+    /**
+     * 验证账本回滚时继续使用原版本缓存
+     */
+    @Test
+    void rollingBackHoldingChangePreservesCacheVersion() {
+        estimateService.estimateBatch(null);
+        String version = estimateCache.currentVersion();
+        transactionTemplate.executeWithoutResult(status -> {
+            buy(KEY_A, "60");
+            status.setRollbackOnly();
+        });
+        assertThat(estimateCache.currentVersion()).isEqualTo(version);
+        assertThat(estimateCache.read(LocalDate.now(), version)).isPresent();
     }
 
     /**

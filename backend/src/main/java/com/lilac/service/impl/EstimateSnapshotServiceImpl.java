@@ -74,6 +74,23 @@ public class EstimateSnapshotServiceImpl implements EstimateSnapshotService {
     }
 
     /**
+     * 取指定正式批次的逐只留存
+     *
+     * @param batchId 正式预估批次主键
+     * @return 留存视图列表
+     */
+    @Override
+    public List<EstimateSnapshotVO> listByBatch(Long batchId) {
+        if (batchId == null) {
+            return List.of();
+        }
+        List<EstimateSnapshot> rows = estimateSnapshotMapper.selectListByQuery(QueryWrapper.create()
+                .eq(EstimateSnapshot::getBatchId, batchId)
+                .orderBy(EstimateSnapshot::getVarietyKey, true));
+        return BeanUtil.copyToList(rows, EstimateSnapshotVO.class);
+    }
+
+    /**
      * 取日期区间内的全部留存，供区间导出补齐区间上下界与方向
      *
      * @param startDate 起始日，含
@@ -137,6 +154,7 @@ public class EstimateSnapshotServiceImpl implements EstimateSnapshotService {
         entity.setRho(item.getRho());
         entity.setResidualP90(item.getResidualP90());
         entity.setQuoteDate(item.getQuoteDate());
+        entity.setQuoteDateSource(item.getQuoteDateSource());
         entity.setDataCutoffDate(item.getQuoteDate() == null ? item.getNetWorthDate() : item.getQuoteDate());
         entity.setBatchId(batchId);
         return entity;

@@ -2,9 +2,12 @@ package com.lilac.service.impl;
 
 import com.lilac.domain.dto.variety.VarietyQueryRequest;
 import com.lilac.domain.vo.EstimateSnapshotVO;
+import com.lilac.domain.vo.EstimateFormalBatchVO;
 import com.lilac.domain.vo.VarietyVO;
 import com.lilac.engine.model.NetWorthReadiness;
 import com.lilac.service.EstimateSnapshotService;
+import com.lilac.service.support.EstimateSnapshotScope;
+import com.lilac.service.EstimateFormalBatchService;
 import com.lilac.service.FundNetWorthService;
 import com.lilac.service.FundSnapshotService;
 import com.lilac.service.NetWorthReadinessService;
@@ -42,6 +45,9 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
 
     @Resource
     private EstimateSnapshotService estimateSnapshotService;
+
+    @Resource
+    private EstimateFormalBatchService estimateFormalBatchService;
 
     @Resource
     private FundNetWorthService fundNetWorthService;
@@ -100,6 +106,7 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
                 targets.add(variety);
             }
         }
+        readiness.setExpectedCount(targets.size());
         List<NetWorthReadiness.Pending> pending = collectPending(targets, tradeDate);
         boolean deadlineReached = deadlineReached(tradeDate, now);
         if (refresh && !pending.isEmpty() && !deadlineReached) {
@@ -251,9 +258,26 @@ public class NetWorthReadinessServiceImpl implements NetWorthReadinessService {
      */
     private Map<String, EstimateSnapshotVO> evaluableSnapshots(LocalDate tradeDate) {
         Map<String, EstimateSnapshotVO> map = new LinkedHashMap<>();
-        for (EstimateSnapshotVO snapshot : estimateSnapshotService.listByDate(tradeDate)) {
+        EstimateFormalBatchVO formal = estimateFormalBatchService.find(tradeDate);
+        List<EstimateSnapshotVO> rows = formal == null
+                ? estimateSnapshotService.listByDate(tradeDate)
+                : estimateSnapshotService.listByBatch(formal.getId());
+        Set<String> allowed = EstimateSnapshotScope.estimableKeys(formal);
+        for (EstimateSnapshotVO snapshot : rows) {
+            if (!tradeDate.equals(snapshot.getTradeDate())) {
+                continue;
+            }
+            if (formal == null) {
+                if (snapshot.getBatchId() != null) {
+                    continue;
+                }
+            } else if (!java.util.Objects.equals(formal.getId(), snapshot.getBatchId())
+                    || !allowed.contains(snapshot.getVarietyKey())) {
+                continue;
+            }
             // 本来就无法预估的基金不会有净值对照，等它只会让整封邮件发不出去
-            if (!Boolean.TRUE.equals(snapshot.getEvaluable())) {
+            if (!Boolean.TRUE.equals(snapshot.getEvaluable())
+                    || EstimateSnapshotScope.alignmentIssue(snapshot, tradeDate) != null) {
                 continue;
             }
             if (snapshot.getVarietyKey() == null || snapshot.getVarietyKey().isBlank()) {

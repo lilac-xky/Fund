@@ -175,6 +175,8 @@ public class ReviewReportServiceImpl implements ReviewReportService {
             row.setOverThreshold(error.getOverThreshold());
             row.setDirectionHit(error.getDirectionHit());
             row.setStatus(statusOf(error));
+            row.setEstimateSource(error.getEstimateSource());
+            row.setBatchId(error.getBatchId());
             rows.add(row);
             if (Boolean.TRUE.equals(error.getOverThreshold())) {
                 overThreshold++;
@@ -207,6 +209,7 @@ public class ReviewReportServiceImpl implements ReviewReportService {
                 : BigDecimal.valueOf(directionHit).multiply(BigDecimal.valueOf(100))
                         .divide(BigDecimal.valueOf(directionTotal), PERCENT_SCALE, RoundingMode.HALF_UP));
         report.setNotes(notesOf(report, directionTotal));
+        report.getNotes().add("来源：仅复盘该交易日已保存的校准误差记录，不按当前持仓、实时缓存或今日策略重建；新校准记录附预估来源和正式批次，既有无归属记录保持原样");
         return report;
     }
 
@@ -299,7 +302,7 @@ public class ReviewReportServiceImpl implements ReviewReportService {
      */
     private List<String> comparisonHeader() {
         return List.of("交易日", "代码", "名称", "类型", "档位", "预估涨跌幅(%)",
-                "实际涨跌幅(%)", "误差(%)", "阈值(%)", "是否超阈值", "方向命中", "状态");
+                "实际涨跌幅(%)", "误差(%)", "阈值(%)", "是否超阈值", "方向命中", "状态", "来源", "正式批次ID");
     }
 
     /**
@@ -315,7 +318,7 @@ public class ReviewReportServiceImpl implements ReviewReportService {
                     text(row.getVarietyName()), text(row.getCategoryLabel()), text(row.getOutputTier()),
                     plain(row.getEstimatedChange()), plain(row.getActualChange()), plain(row.getErrorValue()),
                     plain(row.getThresholdValue()), bool(row.getOverThreshold()),
-                    bool(row.getDirectionHit()), text(row.getStatus())));
+                    bool(row.getDirectionHit()), text(row.getStatus()), text(row.getEstimateSource()), text(row.getBatchId())));
         }
         return rows;
     }
@@ -328,7 +331,7 @@ public class ReviewReportServiceImpl implements ReviewReportService {
     private List<String> errorHistoryHeader() {
         return List.of("交易日", "代码", "名称", "类型", "档位", "预估分支", "预估涨跌幅(%)",
                 "预估方向", "区间下限(%)", "区间上限(%)", "区间宽度(%)", "实际涨跌幅(%)", "误差(%)",
-                "阈值(%)", "是否超阈值", "方向命中", "区间命中", "来源");
+                "阈值(%)", "是否超阈值", "方向命中", "区间命中", "来源", "正式批次ID");
     }
 
     /**
@@ -382,7 +385,7 @@ public class ReviewReportServiceImpl implements ReviewReportService {
                 plain(error.getIntervalWidth()), plain(error.getActualChange()),
                 plain(error.getErrorValue()), plain(error.getThresholdValue()),
                 bool(error.getOverThreshold()), bool(error.getDirectionHit()),
-                bool(error.getInInterval()), text(error.getEstimateSource()));
+                bool(error.getInInterval()), text(error.getEstimateSource()), text(error.getBatchId()));
     }
 
     /**
@@ -399,7 +402,8 @@ public class ReviewReportServiceImpl implements ReviewReportService {
             return map;
         }
         for (EstimateSnapshotVO snapshot : snapshots) {
-            map.put(snapshot.getTradeDate() + "|" + snapshot.getVarietyKey(), snapshot);
+            map.put(snapshot.getTradeDate() + "|" + snapshot.getVarietyKey() + "|" + snapshot.getBatchId()
+                    + "|" + snapshot.getId(), snapshot);
         }
         return map;
     }
@@ -411,7 +415,7 @@ public class ReviewReportServiceImpl implements ReviewReportService {
      * @return 查询键
      */
     private String snapshotKey(EstimateErrorVO error) {
-        return error.getTradeDate() + "|" + error.getVarietyKey();
+        return error.getTradeDate() + "|" + error.getVarietyKey() + "|" + error.getBatchId() + "|" + error.getSnapshotId();
     }
 
     /**

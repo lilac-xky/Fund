@@ -145,11 +145,12 @@ public class EstimateServiceImpl implements EstimateService {
         LocalDate today = fundClock.today();
         boolean refresh = Boolean.TRUE.equals(query.getRefresh());
         boolean fullScope = query.getVarietyKeys() == null || query.getVarietyKeys().isEmpty();
+        String cacheVersion = fullScope ? estimateCache.currentVersion() : null;
         List<String> varietyKeys = resolveVarietyKeys(query);
         ThrowUtils.throwIf(varietyKeys.isEmpty(), HttpsCodeEnum.NOT_FOUND_ERROR,
                 "尚未录入持仓，请先录入品种与持仓");
-        if (fullScope && !refresh) {
-            Optional<EstimateBatchVO> cached = estimateCache.read(today);
+        if (fullScope && !refresh && cacheVersion != null) {
+            Optional<EstimateBatchVO> cached = estimateCache.read(today, cacheVersion);
             if (cached.isPresent()) {
                 EstimateBatchVO hit = cached.get();
                 LocalDate hitDate = hit.getDataDate() == null ? today : hit.getDataDate();
@@ -162,7 +163,7 @@ public class EstimateServiceImpl implements EstimateService {
         // 留存与缓存都按「行情所属交易日」记账，否则开盘前跑一次会拿昨日行情覆盖昨日留档
         LocalDate dataDate = result.getDataDate() == null ? today : result.getDataDate();
         if (fullScope) {
-            estimateCache.save(result, dataDate);
+            estimateCache.save(result, dataDate, cacheVersion);
             recordTrack(result, dataDate);
         }
         return result;
@@ -516,6 +517,7 @@ public class EstimateServiceImpl implements EstimateService {
             return;
         }
         Map<String, BigDecimal> changes = new LinkedHashMap<>();
+        java.util.Set<LocalDate> dates = new java.util.HashSet<>();
         for (String code : thresholds.bondProxyCodeList()) {
             String symbol = BenchmarkResolver.symbolOf(code);
             if (symbol == null) {
@@ -526,28 +528,11 @@ public class EstimateServiceImpl implements EstimateService {
                 continue;
             }
             changes.put(symbol, quote.getChangePercent());
+            dates.add(quote.getTradeDate());
         }
         context.setBondProxyChanges(changes.isEmpty() ? null : changes);
-        // 多代理合成没有单一行情可借日期，这里把各代理的实际交易日带出去，供校准对齐全
-        context.setBondProxyQuoteDate(quoteDateOf(quotes, changes.keySet()));
-    }
-
-    /**
-     * 取各代理行情里最晚的交易日，全部不可用时返回 null
-     *
-     * @param quotes  全部行情
-     * @param symbols 代理标的完整代码
-     * @return 最晚交易日
-     */
-    private LocalDate quoteDateOf(Map<String, MarketQuote> quotes, java.util.Set<String> symbols) {
-        return symbols.stream()
-                .map(quotes::get)
-                .filter(java.util.Objects::nonNull)
-                .filter(MarketQuote::usable)
-                .map(MarketQuote::getTradeDate)
-                .filter(java.util.Objects::nonNull)
-                .max(LocalDate::compareTo)
-                .orElse(null);
+        context.setMixedBondProxyDates(dates.size() > 1);
+        context.setBondProxyQuoteDate(dates.stream().filter(java.util.Objects::nonNull).max(LocalDate::compareTo).orElse(null));
     }
 
     /**

@@ -30,6 +30,14 @@ public interface EstimateSnapshotService {
     List<EstimateSnapshotVO> listByDate(LocalDate tradeDate);
 
     /**
+     * 取指定正式批次的逐只留存
+     *
+     * @param batchId 正式预估批次主键
+     * @return 留存视图列表
+     */
+    List<EstimateSnapshotVO> listByBatch(Long batchId);
+
+    /**
      * 取日期区间内的全部留存，供区间导出补齐区间上下界与方向
      *
      * @param startDate 起始日，含

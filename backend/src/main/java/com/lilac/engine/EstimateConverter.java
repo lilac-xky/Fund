@@ -45,6 +45,7 @@ public class EstimateConverter {
         vo.setHoldingDisclosureDate(outcome.getHoldingDisclosureDate());
         vo.setNetWorthDate(outcome.getNetWorthDate());
         vo.setQuoteDate(outcome.getQuoteDate());
+        vo.setQuoteDateSource(outcome.getQuoteDateSource());
         vo.setRealtime(outcome.getRealtime());
         vo.setProxySymbol(outcome.getProxySymbol());
         vo.setBeta(outcome.getBeta());
