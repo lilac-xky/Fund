@@ -50,12 +50,32 @@ public class DuplicateCleanVO implements Serializable {
     /**
      * 将保留的批次主键，取最早创建的那条
      */
-    private Long keepId;
+    private String keepId;
 
     /**
      * 将删除的批次主键
      */
     private String removeIds;
+
+    /**
+     * 与移除批次关联的流水主键，仅在可确认清理时提供
+     */
+    private String removeChangeIds;
+
+    /**
+     * 是否仅提示复核不可执行
+     */
+    private Boolean reviewOnly;
+
+    /**
+     * 候选身份与安全判定原因
+     */
+    private String reason;
+
+    /**
+     * 预计移除的批次份额合计
+     */
+    private BigDecimal expectedRemoveShares;
 
     private static final long serialVersionUID = 1L;
 }
