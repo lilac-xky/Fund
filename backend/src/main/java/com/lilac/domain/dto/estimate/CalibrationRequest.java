@@ -26,5 +26,8 @@ public class CalibrationRequest implements Serializable {
      */
     private Boolean recompute;
 
+    /** 只按本地留存计算预览 */
+    private Boolean previewOnly;
+
     private static final long serialVersionUID = 1L;
 }

@@ -123,6 +123,11 @@ public class EstimateSnapshotVO implements Serializable {
     private LocalDate quoteDate;
 
     /**
+     * 行情日期来源，旧版未知为空
+     */
+    private String quoteDateSource;
+
+    /**
      * 当时数据截止日期
      */
     private LocalDate dataCutoffDate;

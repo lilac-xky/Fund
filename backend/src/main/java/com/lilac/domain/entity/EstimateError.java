@@ -94,4 +94,10 @@ public class EstimateError extends BaseEntity {
      * 预估来源，SNAPSHOT 取当日留存、RECOMPUTED 事后重算
      */
     private String estimateSource;
+
+    /** 校准使用的正式批次主键 */
+    private Long batchId;
+
+    /** 校准使用的预估留存主键 */
+    private Long snapshotId;
 }

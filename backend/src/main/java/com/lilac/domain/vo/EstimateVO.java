@@ -136,6 +136,11 @@ public class EstimateVO implements Serializable {
     private LocalDate quoteDate;
 
     /**
+     * 行情日期来源，债券分支用于区分实际代理行情与净值日回退
+     */
+    private String quoteDateSource;
+
+    /**
      * 行情是否来自交易时段内
      */
     private Boolean realtime;
